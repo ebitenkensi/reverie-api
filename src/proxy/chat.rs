@@ -10,6 +10,7 @@ use axum::http::{HeaderMap, Method, Response, Uri};
 use axum::Json;
 use serde_json::Value;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::error::AppError;
 use crate::inject;
@@ -150,6 +151,7 @@ pub async fn handle(
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> Result<Response<Body>, AppError> {
+    let start = Instant::now();
     let messages = body.get("messages").and_then(|m| m.as_array());
     let user_input = messages.and_then(|m| find_user_input(m));
     let request_model = body.get("model").and_then(|v| v.as_str());
@@ -178,7 +180,11 @@ pub async fn handle(
             }
             Err(e) => {
                 // Injection failed — log and fall back to original body (FR-2.7).
-                tracing::warn!("injection pipeline failed, skipping: {e}");
+                if matches!(e, AppError::Database(_)) {
+                    tracing::error!("injection pipeline failed due to DB error, skipping: {e}");
+                } else {
+                    tracing::warn!("injection pipeline failed, skipping: {e}");
+                }
                 body.clone()
             }
         }
@@ -219,7 +225,7 @@ pub async fn handle(
     let status = upstream_resp.status();
     let is_upstream_error = status.as_u16() >= 400;
 
-    match (is_stream, is_sse, user_input) {
+    let result = match (is_stream, is_sse, user_input) {
         // ---- SSE streaming with turn recording ----
         (true, true, Some(user_content)) if !is_upstream_error => {
             handle_sse_with_turn(upstream_resp, &state, &user_content).await
@@ -240,7 +246,10 @@ pub async fn handle(
         (_, false, _) => {
             super::build_response(upstream_resp).await
         }
-    }
+    };
+
+    tracing::info!(elapsed = ?start.elapsed(), "turn processing completed");
+    result
 }
 
 /// Handle SSE streaming response, accumulating content and recording
@@ -250,13 +259,11 @@ async fn handle_sse_with_turn(
     state: &Arc<AppState>,
     user_content: &str,
 ) -> Result<Response<Body>, AppError> {
-    // Increment turn counter before streaming.
-    let turn = store::increment_turn_counter(&state.db).await?;
-    tracing::debug!(turn, "turn started (stream)");
-
+    let start = Instant::now();
     let (response, accum_rx) = super::stream::into_response_with_accumulator(upstream);
 
     // Clone what we need for the background task.
+    let db = state.db.clone();
     let state_for_task = Arc::clone(state);
     let user_content = user_content.to_string();
 
@@ -265,18 +272,26 @@ async fn handle_sse_with_turn(
         let result = accum_rx.await;
         match result {
             Ok(Some(assistant_content)) => {
-                // Stream completed with [DONE] — record both messages.
-                if let Err(e) = store::insert_message(&state_for_task.db, "user", &user_content).await {
+                // Stream completed with [DONE] — increment turn and record messages.
+                let turn = match store::increment_turn_counter(&db).await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        tracing::error!("failed to increment turn counter, skipping message recording: {e}");
+                        return;
+                    }
+                };
+                tracing::info!(turn, elapsed = ?start.elapsed(), "turn started (stream)");
+
+                if let Err(e) = store::insert_message(&db, "user", &user_content).await {
                     tracing::error!("failed to insert user message: {e}");
                     return;
                 }
-                if let Err(e) =
-                    store::insert_message(&state_for_task.db, "assistant", &assistant_content).await
+                if let Err(e) = store::insert_message(&db, "assistant", &assistant_content).await
                 {
                     tracing::error!("failed to insert assistant message: {e}");
                     return;
                 }
-                tracing::debug!(turn, "turn completed (stream)");
+                tracing::info!(turn, elapsed = ?start.elapsed(), "turn completed (stream)");
 
                 // Check maintenance threshold.
                 check_maintenance_threshold(&state_for_task).await;
@@ -312,28 +327,39 @@ async fn handle_non_stream_with_turn(
     let response_value: Value = serde_json::from_slice(&body_bytes).unwrap_or(Value::Null);
     let assistant_content = extract_assistant_content(&response_value);
 
-    // Increment turn counter.
-    let turn = store::increment_turn_counter(&state.db).await?;
-    tracing::debug!(turn, "turn started (non-stream)");
-
-    // Record user message regardless of whether assistant content exists.
-    if let Err(e) = store::insert_message(&state.db, "user", user_content).await {
-        tracing::error!("failed to insert user message: {e}");
-        // Abort turn recording on DB error — don't record partial data.
+    // Helper to build the upstream response.
+    let build_response = || {
         let mut builder = Response::builder().status(status);
         for (name, value) in headers.iter() {
             if !super::is_hop_by_hop(name) {
                 builder = builder.header(name, value);
             }
         }
-        return match builder.body(Body::from(body_bytes)) {
+        match builder.body(Body::from(body_bytes.clone())) {
             Ok(resp) => Ok(resp),
             Err(_) => {
                 let mut resp = Response::new(Body::empty());
                 *resp.status_mut() = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
                 Ok(resp)
             }
-        };
+        }
+    };
+
+    // Increment turn counter.
+    let turn = match store::increment_turn_counter(&state.db).await {
+        Ok(t) => t,
+        Err(e) => {
+            tracing::error!("failed to increment turn counter, skipping message recording: {e}");
+            return build_response();
+        }
+    };
+    tracing::info!(turn, "turn started (non-stream)");
+
+    // Record user message regardless of whether assistant content exists.
+    if let Err(e) = store::insert_message(&state.db, "user", user_content).await {
+        tracing::error!("failed to insert user message: {e}");
+        // Abort turn recording on DB error — don't record partial data.
+        return build_response();
     }
 
     if let Some(assistant) = &assistant_content {
@@ -341,28 +367,13 @@ async fn handle_non_stream_with_turn(
             tracing::error!("failed to insert assistant message: {e}");
             // User message already recorded; log but continue.
         }
-        tracing::debug!(turn, "turn completed (non-stream)");
+        tracing::info!(turn, "turn completed (non-stream)");
         check_maintenance_threshold(state).await;
     } else {
         tracing::warn!(turn, "no assistant content in response, user message recorded without assistant");
     }
 
-    // Build the response to send back to the client.
-    let mut builder = Response::builder().status(status);
-    for (name, value) in headers.iter() {
-        if !super::is_hop_by_hop(name) {
-            builder = builder.header(name, value);
-        }
-    }
-
-    match builder.body(Body::from(body_bytes)) {
-        Ok(resp) => Ok(resp),
-        Err(_) => {
-            let mut resp = Response::new(Body::empty());
-            *resp.status_mut() = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
-            Ok(resp)
-        }
-    }
+    build_response()
 }
 
 /// Check if the maintenance threshold has been reached and spawn maintenance

@@ -3,6 +3,7 @@
 //! See REQUIREMENTS.md §7.8 and FR-4.5.
 
 use sqlx::SqlitePool;
+use std::time::Instant;
 
 use crate::config::Config;
 use crate::error::AppError;
@@ -22,6 +23,8 @@ pub async fn update_profile(
     chat_base_url: &str,
     config: &Config,
 ) -> Result<(), AppError> {
+    let start = Instant::now();
+
     // 1. Load current profile.
     let current_profile = store::get_latest_profile(pool).await?;
     let current_body = current_profile
@@ -97,6 +100,6 @@ pub async fn update_profile(
     store::insert_profile(&mut *tx, &new_body, max_cursor).await?;
     tx.commit().await.map_err(AppError::Database)?;
 
-    tracing::info!("user profile updated to new version");
+    tracing::info!(elapsed = ?start.elapsed(), "user profile updated to new version");
     Ok(())
 }

@@ -3,6 +3,7 @@
 //! See REQUIREMENTS.md §7.6 and FR-4.4.
 
 use sqlx::SqlitePool;
+use std::time::Instant;
 
 use crate::config::Config;
 use crate::error::AppError;
@@ -23,6 +24,8 @@ pub async fn consolidate(
     embedding_base_url: &str,
     config: &Config,
 ) -> Result<(), AppError> {
+    let start = Instant::now();
+
     // 1. Load unconsolidated messages.
     let messages = store::load_unconsolidated_messages(pool).await?;
     if messages.is_empty() {
@@ -65,8 +68,14 @@ pub async fn consolidate(
     // 4. Parse JSON array with fallback.
     let summaries = parse_summaries(&response_text);
 
+    if summaries.is_empty() {
+        tracing::warn!("no summaries generated from consolidation, skipping");
+        return Ok(());
+    }
+
     // 5. Generate embeddings and insert memories in a transaction.
     let mut tx = pool.begin().await.map_err(AppError::Database)?;
+    let mut inserted_count = 0usize;
 
     for summary in &summaries {
         let embedding_result = llm::client::generate_embedding(
@@ -94,16 +103,19 @@ pub async fn consolidate(
             current_turn,
         )
         .await?;
+        inserted_count += 1;
     }
 
-    // 6. Mark messages as consolidated.
-    if !msg_ids.is_empty() {
+    // 6. Mark messages as consolidated only if at least one memory was inserted.
+    if inserted_count > 0 && !msg_ids.is_empty() {
         store::mark_messages_consolidated(&mut *tx, &msg_ids).await?;
+    } else if inserted_count == 0 {
+        tracing::warn!("no memories were successfully inserted, skipping message consolidation");
     }
 
     tx.commit().await.map_err(AppError::Database)?;
 
-    tracing::info!(count = summaries.len(), "consolidated messages into memories");
+    tracing::info!(elapsed = ?start.elapsed(), count = inserted_count, "consolidated messages into memories");
     Ok(())
 }
 

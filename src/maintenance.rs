@@ -4,6 +4,7 @@
 
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 use crate::config::Config;
 use crate::error::AppError;
@@ -43,6 +44,8 @@ pub fn try_start_maintenance(state: Arc<AppState>) {
 ///
 /// Each step catches its own errors and logs them (FR-4.2).
 pub async fn run_maintenance(state: &AppState) {
+    let start = Instant::now();
+
     // Step 1: Forget cascade.
     forget_cascade(state).await;
 
@@ -71,7 +74,7 @@ pub async fn run_maintenance(state: &AppState) {
         tracing::error!("profile update failed: {e}");
     }
 
-    tracing::info!("maintenance cycle completed");
+    tracing::info!(elapsed = ?start.elapsed(), "maintenance cycle completed");
 }
 
 /// Execute the forget cascade: decay → degrade → delete.
@@ -88,6 +91,7 @@ async fn forget_cascade(state: &AppState) {
     };
 
     // 1. Decay: multiply importance by decay_rate for old memories.
+    let decay_start = Instant::now();
     match store::decay_memory_importance(
         pool,
         current_turn,
@@ -96,19 +100,21 @@ async fn forget_cascade(state: &AppState) {
     )
     .await
     {
-        Ok(count) => tracing::info!(count, "memories decayed"),
+        Ok(count) => tracing::info!(elapsed = ?decay_start.elapsed(), count, "memories decayed"),
         Err(e) => tracing::error!("decay step failed: {e}"),
     }
 
     // 2. Degrade: find memories that should be degraded and rewrite them.
+    let degrade_start = Instant::now();
     match degrade_memories(state, current_turn).await {
-        Ok(count) => tracing::info!(count, "memories degraded"),
+        Ok(count) => tracing::info!(elapsed = ?degrade_start.elapsed(), count, "memories degraded"),
         Err(e) => tracing::error!("degradation step failed: {e}"),
     }
 
     // 3. Delete: remove memories that meet deletion criteria.
+    let delete_start = Instant::now();
     match delete_memories(pool, current_turn, config).await {
-        Ok(count) => tracing::info!(count, "memories deleted"),
+        Ok(count) => tracing::info!(elapsed = ?delete_start.elapsed(), count, "memories deleted"),
         Err(e) => tracing::error!("deletion step failed: {e}"),
     }
 }
@@ -123,6 +129,7 @@ async fn degrade_memories(
     state: &AppState,
     _current_turn: i64,
 ) -> Result<usize, AppError> {
+    let start = Instant::now();
     let memories = store::load_all_memories(&state.db).await?;
     let config = &state.config;
 
@@ -187,6 +194,7 @@ async fn degrade_memories(
         degraded += 1;
     }
 
+    tracing::info!(elapsed = ?start.elapsed(), count = degraded, "degraded memories");
     Ok(degraded)
 }
 
@@ -196,6 +204,7 @@ async fn delete_memories(
     current_turn: i64,
     config: &Config,
 ) -> Result<usize, AppError> {
+    let start = Instant::now();
     let memories = store::load_all_memories(pool).await?;
     let mut deleted = 0usize;
     for memory in &memories {
@@ -209,5 +218,6 @@ async fn delete_memories(
             deleted += 1;
         }
     }
+    tracing::info!(elapsed = ?start.elapsed(), count = deleted, "deleted memories");
     Ok(deleted)
 }
