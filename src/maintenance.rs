@@ -152,6 +152,7 @@ async fn degrade_memories(
             config.meta.temperature,
             config.meta.max_tokens,
             &config.upstream.api_key,
+            config.meta.disable_thinking,
             llm::prompts::DEGRADATION_SYSTEM_PROMPT,
             &llm::prompts::build_degradation_user_prompt(&memory.summary),
         )
@@ -163,6 +164,16 @@ async fn degrade_memories(
                 continue;
             }
         };
+
+        // Guard against an empty rewrite: storing it would erase the memory's
+        // summary. Leave the memory as-is; the next cycle will retry.
+        if degraded_summary.trim().is_empty() {
+            tracing::warn!(
+                "degradation produced empty summary for memory {}, skipping",
+                memory.id
+            );
+            continue;
+        }
 
         // Regenerate embedding.
         let embedding = match llm::client::generate_embedding(

@@ -169,6 +169,12 @@ pub struct MetaConfig {
     pub temperature: f64,
     /// Max tokens for the meta-generation call.
     pub max_tokens: u32,
+    /// When true, inject `chat_template_kwargs: {enable_thinking: false}` into
+    /// internal meta-generation requests. This suppresses the long
+    /// `reasoning_content` that reasoning models (e.g. gemma) emit before the
+    /// real answer, which otherwise exhausts `max_tokens` and yields empty
+    /// content. Off by default to preserve standard OpenAI compatibility.
+    pub disable_thinking: bool,
 }
 
 impl Default for MetaConfig {
@@ -177,6 +183,7 @@ impl Default for MetaConfig {
             model: String::new(),
             temperature: 0.3,
             max_tokens: 512,
+            disable_thinking: false,
         }
     }
 }
@@ -296,6 +303,21 @@ fn override_f64(field: &mut f64, name: &str, val: &str) -> bool {
     }
 }
 
+/// Parse an env-var string into `bool`, updating the field on success.
+/// Logs a warning on parse failure.
+fn override_bool(field: &mut bool, name: &str, val: &str) -> bool {
+    match val.parse::<bool>() {
+        Ok(parsed) => {
+            *field = parsed;
+            true
+        }
+        Err(e) => {
+            tracing::warn!("ignoring env var {name}: failed to parse {val:?} as bool: {e}");
+            false
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Environment variable overrides
 // ---------------------------------------------------------------------------
@@ -341,6 +363,9 @@ fn apply_env_overrides(config: &mut Config) {
     }
     if let Ok(val) = std::env::var("REVERIE_META_MAX_TOKENS") {
         override_u32(&mut config.meta.max_tokens, "REVERIE_META_MAX_TOKENS", &val);
+    }
+    if let Ok(val) = std::env::var("REVERIE_META_DISABLE_THINKING") {
+        override_bool(&mut config.meta.disable_thinking, "REVERIE_META_DISABLE_THINKING", &val);
     }
 
     // -- Memory --

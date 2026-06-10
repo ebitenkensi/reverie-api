@@ -130,6 +130,7 @@ async fn try_injection(
         state.config.meta.temperature,
         state.config.meta.max_tokens,
         &state.config.upstream.api_key,
+        state.config.meta.disable_thinking,
         system_prompt,
         &user_prompt,
     )

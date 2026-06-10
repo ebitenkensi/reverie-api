@@ -80,6 +80,7 @@ pub async fn generate_meta(
     temperature: f64,
     max_tokens: u32,
     api_key: &SecretString,
+    disable_thinking: bool,
     system_prompt: &str,
     user_prompt: &str,
 ) -> Result<String, AppError> {
@@ -92,7 +93,7 @@ pub async fn generate_meta(
         req = req.header("Authorization", auth);
     }
 
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "model": model,
         "temperature": temperature,
         "max_tokens": max_tokens,
@@ -102,6 +103,12 @@ pub async fn generate_meta(
             {"role": "user", "content": user_prompt}
         ]
     });
+
+    // Suppress reasoning-model thinking output on internal calls when enabled.
+    // Non-standard llama.cpp extension; only sent when explicitly opted in.
+    if disable_thinking {
+        body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
+    }
 
     let response = req
         .json(&body)

@@ -59,17 +59,23 @@ pub async fn consolidate(
         config.meta.temperature,
         config.meta.max_tokens,
         &config.upstream.api_key,
+        config.meta.disable_thinking,
         llm::prompts::CONSOLIDATION_SYSTEM_PROMPT,
         &user_prompt,
     )
     .await
     .map_err(|e| AppError::Maintenance(format!("consolidation LLM call failed: {e}")))?;
 
-    // 4. Parse JSON array with fallback.
-    let summaries = parse_summaries(&response_text);
+    // 4. Parse JSON array with fallback, dropping any empty/whitespace summaries
+    //    (a reasoning model that exhausts its token budget yields empty content,
+    //    which must never be stored as a memory).
+    let summaries: Vec<String> = parse_summaries(&response_text)
+        .into_iter()
+        .filter(|s| !s.trim().is_empty())
+        .collect();
 
     if summaries.is_empty() {
-        tracing::warn!("no summaries generated from consolidation, skipping");
+        tracing::warn!("no non-empty summaries generated from consolidation, skipping");
         return Ok(());
     }
 

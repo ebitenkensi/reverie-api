@@ -73,13 +73,23 @@ pub async fn update_profile(
         config.meta.temperature,
         config.meta.max_tokens,
         &config.upstream.api_key,
+        config.meta.disable_thinking,
         llm::prompts::PROFILE_SYSTEM_PROMPT,
         &user_prompt,
     )
     .await
     .map_err(|e| AppError::Maintenance(format!("profile update LLM call failed: {e}")))?;
 
-    // 5. Truncate if necessary.
+    // 5. Guard against an empty response. A reasoning model that spends its
+    //    whole budget on reasoning_content returns empty content; storing it
+    //    would overwrite (and destroy) the accumulated profile. Keep the
+    //    existing version untouched and retry on the next cycle.
+    if response.trim().is_empty() {
+        tracing::warn!("profile update produced empty content, keeping existing profile");
+        return Ok(());
+    }
+
+    // 6. Truncate if necessary.
     let new_body = if response.len() > config.memory.profile_max_chars as usize {
         tracing::warn!(
             len = response.len(),
@@ -95,7 +105,7 @@ pub async fn update_profile(
         response
     };
 
-    // 6. Insert new profile version within a transaction.
+    // 7. Insert new profile version within a transaction.
     let mut tx = pool.begin().await.map_err(AppError::Database)?;
     store::insert_profile(&mut *tx, &new_body, max_cursor).await?;
     tx.commit().await.map_err(AppError::Database)?;
