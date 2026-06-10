@@ -119,6 +119,28 @@ async fn forget_cascade(state: &AppState) {
     }
 }
 
+/// Select memories eligible for degradation, applying the batch limit.
+///
+/// Returns the memories to process this cycle. If `batch_limit` is 0,
+/// all eligible memories are returned (no limit).
+#[must_use]
+pub fn select_degradation_candidates(
+    memories: &[store::MemoryRow],
+    degrade_threshold: f64,
+    batch_limit: u32,
+) -> Vec<&store::MemoryRow> {
+    let mut eligible: Vec<_> = memories
+        .iter()
+        .filter(|m| forget::should_degrade(m, degrade_threshold))
+        .collect();
+
+    if batch_limit > 0 {
+        eligible.truncate(batch_limit as usize);
+    }
+
+    eligible
+}
+
 /// Degrade memories that meet the criteria.
 ///
 /// For each memory that should be degraded:
@@ -138,12 +160,20 @@ async fn degrade_memories(
         return Ok(0);
     }
 
-    let mut degraded = 0usize;
-    for memory in &memories {
-        if !forget::should_degrade(memory, config.memory.degrade_threshold) {
-            continue;
-        }
+    let candidates = select_degradation_candidates(
+        &memories,
+        config.memory.degrade_threshold,
+        config.memory.degrade_batch_limit,
+    );
 
+    let total_eligible = memories
+        .iter()
+        .filter(|m| forget::should_degrade(m, config.memory.degrade_threshold))
+        .count();
+    let deferred = total_eligible.saturating_sub(candidates.len());
+
+    let mut degraded = 0usize;
+    for memory in candidates {
         // Call LLM to rewrite summary.
         let degraded_summary = match llm::client::generate_meta(
             &state.http_client,
@@ -205,7 +235,7 @@ async fn degrade_memories(
         degraded += 1;
     }
 
-    tracing::info!(elapsed = ?start.elapsed(), count = degraded, "degraded memories");
+    tracing::info!(elapsed = ?start.elapsed(), degraded, deferred, "degradation cycle completed");
     Ok(degraded)
 }
 
@@ -231,4 +261,64 @@ async fn delete_memories(
     }
     tracing::info!(elapsed = ?start.elapsed(), count = deleted, "deleted memories");
     Ok(deleted)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::memory::store::MemoryRow;
+
+    fn make_memory(id: i64, importance: f64, resolution: i64) -> MemoryRow {
+        MemoryRow {
+            id,
+            summary: String::new(),
+            importance,
+            resolution,
+            embedding: vec![],
+            created_turn: 1,
+        }
+    }
+
+    #[test]
+    fn test_select_degradation_candidates_no_limit() {
+        let memories = vec![
+            make_memory(1, 0.2, 0), // eligible
+            make_memory(2, 0.5, 0), // not eligible (above threshold)
+            make_memory(3, 0.1, 0), // eligible
+        ];
+        let candidates = select_degradation_candidates(&memories, 0.3, 0);
+        assert_eq!(candidates.len(), 2);
+    }
+
+    #[test]
+    fn test_select_degradation_candidates_with_limit() {
+        let memories = vec![
+            make_memory(1, 0.2, 0),  // eligible
+            make_memory(2, 0.1, 0),  // eligible
+            make_memory(3, 0.05, 0), // eligible
+        ];
+        let candidates = select_degradation_candidates(&memories, 0.3, 2);
+        assert_eq!(candidates.len(), 2);
+    }
+
+    #[test]
+    fn test_select_degradation_candidates_already_degraded() {
+        let memories = vec![
+            make_memory(1, 0.2, 0), // eligible
+            make_memory(2, 0.1, 1), // already degraded (resolution=1)
+        ];
+        let candidates = select_degradation_candidates(&memories, 0.3, 0);
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].id, 1);
+    }
+
+    #[test]
+    fn test_select_degradation_candidates_none_eligible() {
+        let memories = vec![
+            make_memory(1, 0.5, 0), // above threshold
+            make_memory(2, 0.3, 1), // already degraded
+        ];
+        let candidates = select_degradation_candidates(&memories, 0.3, 0);
+        assert!(candidates.is_empty());
+    }
 }

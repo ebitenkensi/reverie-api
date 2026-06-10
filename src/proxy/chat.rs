@@ -76,7 +76,16 @@ async fn try_injection(
         .iter()
         .map(|m| (m.id, llm::client::decode_embedding(&m.embedding)))
         .collect();
-    let hits = search::top_k(&query_embedding, &memory_refs, state.config.memory.top_k as usize);
+    let hits = search::top_k_with_threshold(
+        &query_embedding,
+        &memory_refs,
+        state.config.memory.top_k as usize,
+        state.config.memory.similarity_threshold,
+    );
+
+    for (id, sim) in &hits {
+        tracing::debug!(memory_id = *id, similarity = *sim, "injection candidate");
+    }
 
     // 5. If no hits with positive similarity, skip injection.
     if hits.is_empty() || hits.iter().all(|(_, sim)| *sim <= 0.0) {

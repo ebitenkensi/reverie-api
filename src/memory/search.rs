@@ -26,6 +26,39 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> f32 {
     dot / (norm_a * norm_b)
 }
 
+/// Select the top-K memories by cosine similarity to `query`, excluding
+/// those below `threshold`.
+///
+/// When `threshold` is `0.0`, behaviour is identical to [`top_k`].
+/// Returns a vector of `(memory_id, similarity)` sorted by descending
+/// similarity, limited to `k` entries.
+#[allow(dead_code)]
+#[must_use]
+pub fn top_k_with_threshold(
+    query: &[f32],
+    memories: &[(i64, Vec<f32>)],
+    k: usize,
+    threshold: f64,
+) -> Vec<(i64, f32)> {
+    let mut scores: Vec<(i64, f32)> = memories
+        .iter()
+        .map(|(id, embedding)| {
+            let sim = cosine_similarity(query, embedding);
+            (*id, sim)
+        })
+        .filter(|(_, sim)| threshold <= 0.0 || (*sim as f64) >= threshold)
+        .collect();
+
+    // Sort descending by similarity. Use `partial_cmp` with an `Equal`
+    // fallback since f32 does not implement `Ord`.
+    scores.sort_by(|a, b| {
+        b.1.partial_cmp(&a.1)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    scores.truncate(k);
+    scores
+}
+
 /// Select the top-K memories by cosine similarity to `query`.
 ///
 /// Memories whose embedding dimension does not match `query` receive a
@@ -41,22 +74,7 @@ pub fn top_k(
     memories: &[(i64, Vec<f32>)],
     k: usize,
 ) -> Vec<(i64, f32)> {
-    let mut scores: Vec<(i64, f32)> = memories
-        .iter()
-        .map(|(id, embedding)| {
-            let sim = cosine_similarity(query, embedding);
-            (*id, sim)
-        })
-        .collect();
-
-    // Sort descending by similarity. Use `partial_cmp` with an `Equal`
-    // fallback since f32 does not implement `Ord`.
-    scores.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    scores.truncate(k);
-    scores
+    top_k_with_threshold(query, memories, k, 0.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -169,5 +187,52 @@ mod tests {
         assert_eq!(result[0].0, 2);
         assert_eq!(result[1].0, 1);
         assert_eq!(result[2].0, 3);
+    }
+
+    // -----------------------------------------------------------------------
+    // top_k_with_threshold tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_top_k_with_threshold_filters_negative() {
+        let query = vec![1.0, 0.0];
+        let memories = vec![
+            (1, vec![1.0, 0.0]),   // sim = 1.0
+            (2, vec![-1.0, 0.0]),  // sim = -1.0
+            (3, vec![0.0, 1.0]),   // sim = 0.0
+        ];
+        // threshold 0.0 → same as top_k (all returned, sorted)
+        let result = top_k_with_threshold(&query, &memories, 10, 0.0);
+        assert_eq!(result.len(), 3);
+        // threshold 0.5 → only sim >= 0.5 passes
+        let result = top_k_with_threshold(&query, &memories, 10, 0.5);
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].0, 1);
+    }
+
+    #[test]
+    fn test_top_k_with_threshold_exact_boundary() {
+        let query = vec![1.0, 0.0];
+        let memories = vec![
+            (1, vec![1.0, 0.0]),     // sim = 1.0
+            (3, vec![0.707, 0.707]), // sim ≈ 0.707
+        ];
+        // threshold = 0.707 → both pass (>=)
+        let result = top_k_with_threshold(&query, &memories, 10, 0.707);
+        assert_eq!(result.len(), 2);
+        assert_eq!(result[0].0, 1); // sim = 1.0 > 0.707
+        assert_eq!(result[1].0, 3); // sim ≈ 0.707 >= 0.707
+    }
+
+    #[test]
+    fn test_top_k_with_threshold_filters_all() {
+        let query = vec![1.0, 0.0];
+        let memories = vec![
+            (1, vec![-1.0, 0.0]),  // sim = -1.0
+            (2, vec![0.0, 1.0]),   // sim = 0.0
+        ];
+        // threshold 0.5 → nothing passes
+        let result = top_k_with_threshold(&query, &memories, 10, 0.5);
+        assert!(result.is_empty());
     }
 }

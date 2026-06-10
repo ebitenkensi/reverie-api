@@ -132,19 +132,50 @@ pub async fn consolidate(
 fn parse_summaries(response: &str) -> Vec<String> {
     let trimmed = response.trim();
 
+    // Strip SSE-style `data: ` / `data:` prefixes (some upstream endpoints
+    // return SSE framing even in non-streaming mode).
+    // Only assume SSE format if the first non-empty line starts with `data:`.
+    let stripped: String = if trimmed
+        .lines()
+        .find(|l| !l.trim().is_empty())
+        .is_some_and(|line| line.starts_with("data:"))
+    {
+        trimmed
+            .lines()
+            .filter_map(|line| {
+                let stripped = if let Some(rest) = line.strip_prefix("data: ") {
+                    rest
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    rest
+                } else {
+                    line
+                };
+                // Skip SSE termination marker lines.
+                if stripped == "[DONE]" {
+                    None
+                } else {
+                    Some(stripped)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    } else {
+        trimmed.to_string()
+    };
+
     // Strip markdown code fences.
-    let content = if trimmed.starts_with("```json") {
-        trimmed
+    let content = if stripped.starts_with("```json") {
+        stripped
             .strip_prefix("```json")
-            .unwrap_or(trimmed)
+            .unwrap_or(&stripped)
             .trim()
-    } else if trimmed.starts_with("```") {
-        trimmed
+    } else if stripped.starts_with("```") {
+        stripped
             .strip_prefix("```")
-            .unwrap_or(trimmed)
+            .unwrap_or(&stripped)
             .trim()
     } else {
-        trimmed
+        &stripped
     };
     let content = if content.ends_with("```") {
         content
@@ -199,5 +230,29 @@ mod tests {
         let summaries = parse_summaries(response);
         assert_eq!(summaries.len(), 1);
         assert_eq!(summaries[0], "This is just a plain text summary.");
+    }
+
+    #[test]
+    fn test_parse_summaries_sse_data_with_space() {
+        let response = "data: [\"likes coffee\", \"has a cat\"]";
+        let summaries = parse_summaries(response);
+        assert_eq!(summaries.len(), 2);
+        assert_eq!(summaries[0], "likes coffee");
+        assert_eq!(summaries[1], "has a cat");
+    }
+
+    #[test]
+    fn test_parse_summaries_sse_data_without_space() {
+        let response = "data:[\"likes coffee\",\"has a cat\"]";
+        let summaries = parse_summaries(response);
+        assert_eq!(summaries.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_summaries_sse_data_mixed() {
+        // Every line has data: prefix, strips them all
+        let response = "data: [\"a\", \"b\"]";
+        let summaries = parse_summaries(response);
+        assert_eq!(summaries.len(), 2);
     }
 }

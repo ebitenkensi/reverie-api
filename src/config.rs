@@ -194,6 +194,10 @@ impl Default for MetaConfig {
 pub struct MemoryConfig {
     /// Number of top-K memories to retrieve during similarity search.
     pub top_k: u32,
+    /// Minimum cosine similarity for a memory to be injected.
+    /// Memories below this threshold are excluded even if they rank in top-K.
+    /// Default 0.0 preserves current behaviour (any positive similarity passes).
+    pub similarity_threshold: f64,
     /// Number of un-consolidated messages before triggering maintenance.
     pub maintenance_threshold: u32,
     /// Default importance assigned to newly created memories.
@@ -212,12 +216,16 @@ pub struct MemoryConfig {
     pub delete_grace_turns: u32,
     /// Maximum character count for the user profile.
     pub profile_max_chars: u32,
+    /// Maximum number of memories to degrade per maintenance cycle.
+    /// 0 means no limit (process all eligible memories in one cycle).
+    pub degrade_batch_limit: u32,
 }
 
 impl Default for MemoryConfig {
     fn default() -> Self {
         Self {
             top_k: 3,
+            similarity_threshold: 0.0,
             maintenance_threshold: 20,
             initial_importance: 0.5,
             amplification: 0.05,
@@ -227,6 +235,7 @@ impl Default for MemoryConfig {
             min_importance: 0.1,
             delete_grace_turns: 200,
             profile_max_chars: 2000,
+            degrade_batch_limit: 0,
         }
     }
 }
@@ -372,6 +381,9 @@ fn apply_env_overrides(config: &mut Config) {
     if let Ok(val) = std::env::var("REVERIE_MEMORY_TOP_K") {
         override_u32(&mut config.memory.top_k, "REVERIE_MEMORY_TOP_K", &val);
     }
+    if let Ok(val) = std::env::var("REVERIE_MEMORY_SIMILARITY_THRESHOLD") {
+        override_f64(&mut config.memory.similarity_threshold, "REVERIE_MEMORY_SIMILARITY_THRESHOLD", &val);
+    }
     if let Ok(val) = std::env::var("REVERIE_MEMORY_MAINTENANCE_THRESHOLD") {
         override_u32(&mut config.memory.maintenance_threshold, "REVERIE_MEMORY_MAINTENANCE_THRESHOLD", &val);
     }
@@ -398,6 +410,9 @@ fn apply_env_overrides(config: &mut Config) {
     }
     if let Ok(val) = std::env::var("REVERIE_MEMORY_PROFILE_MAX_CHARS") {
         override_u32(&mut config.memory.profile_max_chars, "REVERIE_MEMORY_PROFILE_MAX_CHARS", &val);
+    }
+    if let Ok(val) = std::env::var("REVERIE_MEMORY_DEGRADE_BATCH_LIMIT") {
+        override_u32(&mut config.memory.degrade_batch_limit, "REVERIE_MEMORY_DEGRADE_BATCH_LIMIT", &val);
     }
 }
 
