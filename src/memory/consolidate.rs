@@ -1,0 +1,185 @@
+//! Message consolidation: extracting memories from unconsolidated messages.
+//!
+//! See REQUIREMENTS.md §7.6 and FR-4.4.
+
+use sqlx::SqlitePool;
+
+use crate::config::Config;
+use crate::error::AppError;
+use crate::llm;
+use crate::memory::store;
+
+/// Consolidate unconsolidated messages into memories.
+///
+/// 1. Load unconsolidated messages
+/// 2. Format and send to LLM for summarization
+/// 3. Parse JSON array response (with fallback)
+/// 4. Generate embeddings and insert memories
+/// 5. Mark messages as consolidated
+pub async fn consolidate(
+    pool: &SqlitePool,
+    http_client: &reqwest::Client,
+    chat_base_url: &str,
+    embedding_base_url: &str,
+    config: &Config,
+) -> Result<(), AppError> {
+    // 1. Load unconsolidated messages.
+    let messages = store::load_unconsolidated_messages(pool).await?;
+    if messages.is_empty() {
+        tracing::debug!("no unconsolidated messages to process");
+        return Ok(());
+    }
+
+    let current_turn = store::get_turn_counter(pool).await?;
+    let msg_ids: Vec<i64> = messages.iter().map(|m| m.id).collect();
+
+    // 2. Format as role: content pairs.
+    let pairs: Vec<(String, String)> = messages
+        .iter()
+        .map(|m| (m.role.clone(), m.content.clone()))
+        .collect();
+    let user_prompt = llm::prompts::build_consolidation_user_prompt(&pairs);
+
+    // Determine model for consolidation.
+    let model = if !config.meta.model.is_empty() {
+        config.meta.model.clone()
+    } else {
+        tracing::warn!("no model configured for consolidation, skipping");
+        return Ok(());
+    };
+
+    // 3. Call LLM for summarization.
+    let response_text = llm::client::generate_meta(
+        http_client,
+        chat_base_url,
+        &model,
+        config.meta.temperature,
+        config.meta.max_tokens,
+        &config.upstream.api_key,
+        llm::prompts::CONSOLIDATION_SYSTEM_PROMPT,
+        &user_prompt,
+    )
+    .await
+    .map_err(|e| AppError::Maintenance(format!("consolidation LLM call failed: {e}")))?;
+
+    // 4. Parse JSON array with fallback.
+    let summaries = parse_summaries(&response_text);
+
+    // 5. Generate embeddings and insert memories in a transaction.
+    let mut tx = pool.begin().await.map_err(AppError::Database)?;
+
+    for summary in &summaries {
+        let embedding_result = llm::client::generate_embedding(
+            http_client,
+            embedding_base_url,
+            &config.embedding.model,
+            &config.embedding.api_key,
+            summary,
+        )
+        .await;
+
+        let embedding = match embedding_result {
+            Ok(vec) => llm::client::encode_embedding(&vec),
+            Err(e) => {
+                tracing::warn!("failed to generate embedding for summary, skipping: {e}");
+                continue;
+            }
+        };
+
+        store::insert_memory(
+            &mut *tx,
+            summary,
+            config.memory.initial_importance,
+            &embedding,
+            current_turn,
+        )
+        .await?;
+    }
+
+    // 6. Mark messages as consolidated.
+    if !msg_ids.is_empty() {
+        store::mark_messages_consolidated(&mut *tx, &msg_ids).await?;
+    }
+
+    tx.commit().await.map_err(AppError::Database)?;
+
+    tracing::info!(count = summaries.len(), "consolidated messages into memories");
+    Ok(())
+}
+
+/// Parse the LLM response as a JSON array of summary strings.
+///
+/// Strips markdown code fences if present. If parsing fails,
+/// treats the entire response as a single summary.
+fn parse_summaries(response: &str) -> Vec<String> {
+    let trimmed = response.trim();
+
+    // Strip markdown code fences.
+    let content = if trimmed.starts_with("```json") {
+        trimmed
+            .strip_prefix("```json")
+            .unwrap_or(trimmed)
+            .trim()
+    } else if trimmed.starts_with("```") {
+        trimmed
+            .strip_prefix("```")
+            .unwrap_or(trimmed)
+            .trim()
+    } else {
+        trimmed
+    };
+    let content = if content.ends_with("```") {
+        content
+            .strip_suffix("```")
+            .unwrap_or(content)
+            .trim()
+    } else {
+        content
+    };
+
+    // Try to parse as JSON array.
+    match serde_json::from_str::<Vec<String>>(content) {
+        Ok(arr) if !arr.is_empty() => arr,
+        _ => {
+            tracing::warn!(
+                "failed to parse consolidation response as JSON array, treating as single summary"
+            );
+            vec![content.to_string()]
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_summaries_json_array() {
+        let response = r#"["likes coffee", "works at office", "has a dog"]"#;
+        let summaries = parse_summaries(response);
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(summaries[0], "likes coffee");
+    }
+
+    #[test]
+    fn test_parse_summaries_with_code_fence() {
+        let response = "```json\n[\"item1\", \"item2\"]\n```";
+        let summaries = parse_summaries(response);
+        assert_eq!(summaries.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_summaries_with_code_fence_no_json() {
+        let response = "```\n[\"a\", \"b\"]\n```";
+        let summaries = parse_summaries(response);
+        assert_eq!(summaries.len(), 2);
+    }
+
+    #[test]
+    fn test_parse_summaries_fallback() {
+        let response = "This is just a plain text summary.";
+        let summaries = parse_summaries(response);
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0], "This is just a plain text summary.");
+    }
+}

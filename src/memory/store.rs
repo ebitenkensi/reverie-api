@@ -183,6 +183,154 @@ pub async fn load_unconsolidated_messages(
 }
 
 // ---------------------------------------------------------------------------
+// memory operations (maintenance)
+// ---------------------------------------------------------------------------
+
+/// Apply decay to qualifying memories.
+///
+/// Multiplies `importance` by `decay_rate` for all memories where
+/// `current_turn - created_turn > decay_after_turns`.
+/// Returns the number of affected rows.
+#[allow(dead_code)]
+pub async fn decay_memory_importance(
+    pool: &SqlitePool,
+    current_turn: i64,
+    decay_after_turns: u32,
+    decay_rate: f64,
+) -> Result<u64, AppError> {
+    let threshold = current_turn - decay_after_turns as i64;
+    let result = sqlx::query(
+        "UPDATE memory SET importance = importance * ? WHERE created_turn < ?",
+    )
+    .bind(decay_rate)
+    .bind(threshold)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+/// Delete a memory by ID.
+#[allow(dead_code)]
+pub async fn delete_memory(pool: &SqlitePool, id: i64) -> Result<(), AppError> {
+    sqlx::query("DELETE FROM memory WHERE id = ?")
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+/// Update a memory's summary, resolution, and embedding (used after degradation).
+#[allow(dead_code)]
+pub async fn update_memory_after_degradation(
+    pool: &SqlitePool,
+    id: i64,
+    summary: &str,
+    embedding: &[u8],
+) -> Result<(), AppError> {
+    sqlx::query(
+        "UPDATE memory SET summary = ?, resolution = 1, embedding = ? WHERE id = ?",
+    )
+    .bind(summary)
+    .bind(embedding)
+    .bind(id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Insert a new memory record.
+pub async fn insert_memory<'e, E>(
+    executor: E,
+    summary: &str,
+    importance: f64,
+    embedding: &[u8],
+    created_turn: i64,
+) -> Result<i64, AppError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    let result = sqlx::query(
+        "INSERT INTO memory (summary, importance, resolution, embedding, created_turn) \
+         VALUES (?, ?, 0, ?, ?)",
+    )
+    .bind(summary)
+    .bind(importance)
+    .bind(embedding)
+    .bind(created_turn)
+    .execute(executor)
+    .await?;
+    Ok(result.last_insert_rowid())
+}
+
+/// Mark messages as consolidated by their IDs.
+pub async fn mark_messages_consolidated<'e, E>(
+    executor: E,
+    ids: &[i64],
+) -> Result<(), AppError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    if ids.is_empty() {
+        return Ok(());
+    }
+    // Build placeholders dynamically: "?,?,?"
+    let placeholders: Vec<&str> = ids.iter().map(|_| "?").collect();
+    let sql = format!(
+        "UPDATE message SET consolidated = 1 WHERE id IN ({})",
+        placeholders.join(",")
+    );
+    let mut query = sqlx::query(&sql);
+    for &id in ids {
+        query = query.bind(id);
+    }
+    query.execute(executor).await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// user_profile operations (maintenance)
+// ---------------------------------------------------------------------------
+
+/// Insert a new user profile version.
+///
+/// `version` and `update_cursor` are provided by the caller.
+/// This should be called within a transaction that also advances the cursor.
+pub async fn insert_profile<'e, E>(
+    executor: E,
+    body: &str,
+    update_cursor: i64,
+) -> Result<(), AppError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    sqlx::query(
+        "INSERT INTO user_profile (version, body, update_cursor) \
+         SELECT COALESCE(MAX(version), 0) + 1, ?, ? FROM user_profile",
+    )
+    .bind(body)
+    .bind(update_cursor)
+    .execute(executor)
+    .await?;
+    Ok(())
+}
+
+/// Load memories created after the given cursor (for profile update).
+#[allow(dead_code)]
+pub async fn load_memories_since_cursor(
+    pool: &SqlitePool,
+    cursor: i64,
+) -> Result<Vec<MemoryRow>, AppError> {
+    let rows = sqlx::query_as::<_, MemoryRow>(
+        "SELECT id, summary, importance, resolution, embedding, created_turn \
+         FROM memory WHERE created_turn > ? ORDER BY created_turn",
+    )
+    .bind(cursor)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+// ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
 
@@ -295,5 +443,85 @@ mod tests {
         assert!((mems[1].importance - 0.8).abs() < 1e-6);
         assert_eq!(mems[0].created_turn, 1);
         assert_eq!(mems[1].created_turn, 2);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_decay_memory_importance(pool: SqlitePool) {
+        let emb = vec![0u8; 16];
+        // Insert 3 memories: old (turn 1), borderline (turn 50), new (turn 60)
+        sqlx::query("INSERT INTO memory (summary, importance, embedding, created_turn) VALUES (?, ?, ?, ?)")
+            .bind("old").bind(0.8).bind(&emb).bind(1i64).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO memory (summary, importance, embedding, created_turn) VALUES (?, ?, ?, ?)")
+            .bind("borderline").bind(0.6).bind(&emb).bind(50i64).execute(&pool).await.unwrap();
+        sqlx::query("INSERT INTO memory (summary, importance, embedding, created_turn) VALUES (?, ?, ?, ?)")
+            .bind("new").bind(0.9).bind(&emb).bind(60i64).execute(&pool).await.unwrap();
+
+        // Decay with current_turn=100, decay_after=50 → memories with created_turn < 50 decay
+        let affected = decay_memory_importance(&pool, 100, 50, 0.95).await.unwrap();
+        assert_eq!(affected, 1); // only "old" (turn 1) decays
+
+        // Check old memory was decayed (0.8 * 0.95 = 0.76)
+        let row: (f64,) = sqlx::query_as("SELECT importance FROM memory WHERE summary = 'old'")
+            .fetch_one(&pool).await.unwrap();
+        assert!((row.0 - 0.76).abs() < 1e-6);
+
+        // New memory not decayed
+        let row: (f64,) = sqlx::query_as("SELECT importance FROM memory WHERE summary = 'new'")
+            .fetch_one(&pool).await.unwrap();
+        assert!((row.0 - 0.9).abs() < 1e-6);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_delete_memory(pool: SqlitePool) {
+        let emb = vec![0u8; 16];
+        sqlx::query("INSERT INTO memory (summary, importance, embedding, created_turn) VALUES (?, ?, ?, ?)")
+            .bind("to_delete").bind(0.1).bind(&emb).bind(1i64).execute(&pool).await.unwrap();
+
+        assert_eq!(load_all_memories(&pool).await.unwrap().len(), 1);
+        delete_memory(&pool, 1).await.unwrap();
+        assert_eq!(load_all_memories(&pool).await.unwrap().len(), 0);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_insert_memory(pool: SqlitePool) {
+        let emb = vec![0u8; 16];
+        let id = insert_memory(&pool, "test summary", 0.5, &emb, 1).await.unwrap();
+        assert_eq!(id, 1);
+
+        let mems = load_all_memories(&pool).await.unwrap();
+        assert_eq!(mems.len(), 1);
+        assert_eq!(mems[0].summary, "test summary");
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_mark_messages_consolidated(pool: SqlitePool) {
+        insert_message(&pool, "user", "hello").await.unwrap();
+        insert_message(&pool, "assistant", "hi").await.unwrap();
+
+        assert_eq!(count_unconsolidated(&pool).await.unwrap(), 2);
+        mark_messages_consolidated(&pool, &[1, 2]).await.unwrap();
+        assert_eq!(count_unconsolidated(&pool).await.unwrap(), 0);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_mark_messages_consolidated_empty(pool: SqlitePool) {
+        // Should not error on empty list
+        mark_messages_consolidated(&pool, &[]).await.unwrap();
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_insert_profile(pool: SqlitePool) {
+        insert_profile(&pool, "user likes cats", 10).await.unwrap();
+
+        let profile = get_latest_profile(&pool).await.unwrap().unwrap();
+        assert_eq!(profile.version, 1);
+        assert_eq!(profile.body, "user likes cats");
+        assert_eq!(profile.update_cursor, 10);
+
+        // Insert another version
+        insert_profile(&pool, "updated profile", 20).await.unwrap();
+        let profile = get_latest_profile(&pool).await.unwrap().unwrap();
+        assert_eq!(profile.version, 2);
+        assert_eq!(profile.update_cursor, 20);
     }
 }

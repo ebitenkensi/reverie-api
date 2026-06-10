@@ -7,6 +7,7 @@
 mod config;
 mod error;
 mod inject;
+mod maintenance;
 mod memory;
 mod proxy;
 mod llm;
@@ -15,6 +16,7 @@ mod upstream;
 use anyhow::Context;
 use axum::Router;
 use sqlx::SqlitePool;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
@@ -30,6 +32,8 @@ pub struct AppState {
     pub embedding_url: String,
     /// SQLite connection pool (WAL mode).
     pub db: SqlitePool,
+    /// Atomic flag to prevent concurrent maintenance runs.
+    pub maintenance_running: AtomicBool,
 }
 
 /// Health-check handler.
@@ -111,6 +115,7 @@ async fn main() -> anyhow::Result<()> {
         upstream_url,
         embedding_url,
         db,
+        maintenance_running: AtomicBool::new(false),
     });
 
     // Build the axum router.

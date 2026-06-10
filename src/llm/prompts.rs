@@ -24,6 +24,51 @@ pub fn build_meta_user_prompt(
     )
 }
 
+// Consolidation prompts (§7.6)
+
+/// System prompt for consolidation (§7.6).
+pub const CONSOLIDATION_SYSTEM_PROMPT: &str = "会話ログから、利用者に関する長期的に有用な事実・嗜好・出来事を抽出し、独立した記憶単位ごとに1文〜数文で要約せよ。出力はJSON文字列配列のみとする。";
+
+/// User prompt builder for consolidation (§7.6).
+pub fn build_consolidation_user_prompt(messages: &[(String, String)]) -> String {
+    let lines: Vec<String> = messages
+        .iter()
+        .map(|(role, content)| format!("{role}: {content}"))
+        .collect();
+    format!("## 会話ログ\n{}\n\n上記の会話ログから記憶を抽出せよ。", lines.join("\n"))
+}
+
+// Degradation prompts (§7.7)
+
+/// System prompt for degradation/obfuscation (§7.7).
+pub const DEGRADATION_SYSTEM_PROMPT: &str = "以下の記憶を、細部（固有名詞・数値・日時）を落としたおぼろげな記憶の文面に書き換えよ。書き換え後の文面のみを出力せよ。";
+
+/// User prompt builder for degradation (§7.7).
+pub fn build_degradation_user_prompt(summary: &str) -> String {
+    summary.to_string()
+}
+
+// Profile update prompts (§7.8)
+
+/// System prompt for profile update (§7.8).
+pub const PROFILE_SYSTEM_PROMPT: &str = "現行の人物像に新しい記憶を統合し、指定された文字数以内の人物像記述として更新せよ。古い記述と矛盾する場合は新しい情報を優先せよ。本文のみを出力せよ。";
+
+/// User prompt builder for profile update (§7.8).
+pub fn build_profile_user_prompt(
+    current_body: &str,
+    diff_summaries: &[String],
+    max_chars: u32,
+) -> String {
+    let memories_text = diff_summaries
+        .iter()
+        .map(|s| format!("- {s}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!(
+        "## 現行の人物像\n{current_body}\n\n## 新しい記憶\n{memories_text}\n\n{max_chars}文字以内で人物像を更新せよ。"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,5 +100,36 @@ mod tests {
     fn test_build_meta_user_prompt_empty_memories() {
         let prompt = build_meta_user_prompt(Some("profile"), &[], "hi");
         assert!(prompt.contains("## 関連記憶\n\n\n## 当ターン入力"));
+    }
+
+    #[test]
+    fn test_build_consolidation_user_prompt() {
+        let messages = vec![
+            ("user".to_string(), "hello".to_string()),
+            ("assistant".to_string(), "hi".to_string()),
+        ];
+        let prompt = build_consolidation_user_prompt(&messages);
+        assert!(prompt.contains("user: hello"));
+        assert!(prompt.contains("assistant: hi"));
+        assert!(prompt.contains("## 会話ログ"));
+    }
+
+    #[test]
+    fn test_build_degradation_user_prompt() {
+        let summary = "user likes cats";
+        let prompt = build_degradation_user_prompt(summary);
+        assert_eq!(prompt, "user likes cats");
+    }
+
+    #[test]
+    fn test_build_profile_user_prompt() {
+        let body = "user likes cats";
+        let summaries = vec!["likes dogs".to_string()];
+        let prompt = build_profile_user_prompt(body, &summaries, 100);
+        assert!(prompt.contains("## 現行の人物像"));
+        assert!(prompt.contains("user likes cats"));
+        assert!(prompt.contains("## 新しい記憶"));
+        assert!(prompt.contains("- likes dogs"));
+        assert!(prompt.contains("100文字以内で人物像を更新せよ。"));
     }
 }

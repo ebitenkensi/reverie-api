@@ -14,6 +14,7 @@ use std::sync::Arc;
 use crate::error::AppError;
 use crate::inject;
 use crate::llm;
+use crate::maintenance;
 use crate::memory::search;
 use crate::memory::store;
 use crate::AppState;
@@ -246,7 +247,7 @@ pub async fn handle(
 /// the turn on completion.
 async fn handle_sse_with_turn(
     upstream: reqwest::Response,
-    state: &AppState,
+    state: &Arc<AppState>,
     user_content: &str,
 ) -> Result<Response<Body>, AppError> {
     // Increment turn counter before streaming.
@@ -256,8 +257,7 @@ async fn handle_sse_with_turn(
     let (response, accum_rx) = super::stream::into_response_with_accumulator(upstream);
 
     // Clone what we need for the background task.
-    let db = state.db.clone();
-    let threshold = state.config.memory.maintenance_threshold;
+    let state_for_task = Arc::clone(state);
     let user_content = user_content.to_string();
 
     // Spawn a task to wait for stream completion and record the turn.
@@ -266,12 +266,12 @@ async fn handle_sse_with_turn(
         match result {
             Ok(Some(assistant_content)) => {
                 // Stream completed with [DONE] — record both messages.
-                if let Err(e) = store::insert_message(&db, "user", &user_content).await {
+                if let Err(e) = store::insert_message(&state_for_task.db, "user", &user_content).await {
                     tracing::error!("failed to insert user message: {e}");
                     return;
                 }
                 if let Err(e) =
-                    store::insert_message(&db, "assistant", &assistant_content).await
+                    store::insert_message(&state_for_task.db, "assistant", &assistant_content).await
                 {
                     tracing::error!("failed to insert assistant message: {e}");
                     return;
@@ -279,7 +279,7 @@ async fn handle_sse_with_turn(
                 tracing::debug!(turn, "turn completed (stream)");
 
                 // Check maintenance threshold.
-                check_maintenance_threshold(&db, threshold).await;
+                check_maintenance_threshold(&state_for_task).await;
             }
             Ok(None) => {
                 // Client disconnected or stream error — discard (§7.4).
@@ -298,7 +298,7 @@ async fn handle_sse_with_turn(
 /// Handle non-streaming response, recording the turn if upstream succeeded.
 async fn handle_non_stream_with_turn(
     upstream: reqwest::Response,
-    state: &AppState,
+    state: &Arc<AppState>,
     user_content: &str,
 ) -> Result<Response<Body>, AppError> {
     let status = upstream.status();
@@ -342,7 +342,7 @@ async fn handle_non_stream_with_turn(
             // User message already recorded; log but continue.
         }
         tracing::debug!(turn, "turn completed (non-stream)");
-        check_maintenance_threshold(&state.db, state.config.memory.maintenance_threshold).await;
+        check_maintenance_threshold(state).await;
     } else {
         tracing::warn!(turn, "no assistant content in response, user message recorded without assistant");
     }
@@ -365,13 +365,13 @@ async fn handle_non_stream_with_turn(
     }
 }
 
-/// Check if the maintenance threshold has been reached and log it.
-/// Actual maintenance execution will be added in Phase 4.
-async fn check_maintenance_threshold(db: &sqlx::SqlitePool, threshold: u32) {
-    match store::count_unconsolidated(db).await {
+/// Check if the maintenance threshold has been reached and spawn maintenance
+/// if the threshold is exceeded.
+async fn check_maintenance_threshold(state: &Arc<AppState>) {
+    match store::count_unconsolidated(&state.db).await {
         Ok(count) => {
-            if count >= threshold as i64 {
-                tracing::info!(count, threshold, "maintenance threshold reached (not yet implemented)");
+            if count >= state.config.memory.maintenance_threshold as i64 {
+                maintenance::try_start_maintenance(Arc::clone(state));
             }
         }
         Err(e) => {
