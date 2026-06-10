@@ -1,26 +1,31 @@
 //! reverie-api — Entry point.
 //!
-//! Initialises tracing, loads configuration, builds the axum router, and
-//! starts the HTTP server with graceful shutdown on SIGINT / SIGTERM.
+//! Initialises tracing, loads configuration, opens the database, runs
+//! migrations, builds the axum router, and starts the HTTP server with
+//! graceful shutdown on SIGINT / SIGTERM.
 
 mod config;
 mod error;
+mod memory;
 mod proxy;
 mod upstream;
 
 use anyhow::Context;
 use axum::Router;
+use sqlx::SqlitePool;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 /// Shared application state accessible from all request handlers.
 pub struct AppState {
-    /// Loaded configuration (the DB pool will be added in Phase 2).
+    /// Loaded configuration.
     pub config: config::Config,
     /// Shared HTTP client for upstream requests.
     pub http_client: reqwest::Client,
     /// Normalised upstream base URL (e.g. `http://localhost:8080/v1`).
     pub upstream_url: String,
+    /// SQLite connection pool (WAL mode).
+    pub db: SqlitePool,
 }
 
 /// Health-check handler.
@@ -72,6 +77,23 @@ async fn main() -> anyhow::Result<()> {
     // Load configuration.
     let config = config::load().context("failed to load configuration")?;
 
+    // Open SQLite pool and apply migrations.
+    let db = SqlitePool::connect(&config.server.db_path)
+        .await
+        .context("failed to connect to database")?;
+
+    sqlx::query("PRAGMA journal_mode=WAL")
+        .execute(&db)
+        .await
+        .context("failed to set WAL mode")?;
+
+    sqlx::migrate!("./migrations")
+        .run(&db)
+        .await
+        .context("failed to run database migrations")?;
+
+    tracing::info!("database ready");
+
     // Build shared HTTP client.
     let http_client =
         upstream::build_client().context("failed to build HTTP client")?;
@@ -82,6 +104,7 @@ async fn main() -> anyhow::Result<()> {
         config: config.clone(),
         http_client,
         upstream_url,
+        db,
     });
 
     // Build the axum router.

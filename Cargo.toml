@@ -17,3 +17,4 @@ thiserror = "2"
 futures = "0.3"
 clap = { version = "4", features = ["derive", "env"] }
 anyhow = "1"
+bytes = "1"
