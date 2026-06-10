@@ -38,9 +38,24 @@ temperature = 0.3
 # Max tokens for meta-generation responses.
 max_tokens = 512
 
+# Suppress reasoning output on internal meta calls by sending
+# chat_template_kwargs:{enable_thinking:false} (llama.cpp extension).
+# Strongly recommended for reasoning models: cuts meta/consolidation/
+# degradation latency by an order of magnitude (~195s -> ~1s per call
+# measured with gemma-4-12b).
+disable_thinking = false
+
 [memory]
 # Number of top-K memories to retrieve during similarity search.
 top_k = 3
+
+# Minimum cosine similarity for a memory to be injected (0.0 = disabled).
+# The useful value depends on the embedding model. Calibrated with
+# Qwen3-VL-Embedding-8B (24-turn E2E, n=60 candidates): unrelated queries
+# scored 0.38-0.54 (mostly <= 0.47), genuinely related ones 0.60-0.71.
+# Recommended: 0.5 (moderate). Use 0.55 to cut nearly all noise at the
+# cost of dropping some weakly-related hits.
+similarity_threshold = 0.5
 
 # Number of un-consolidated messages before triggering maintenance.
 maintenance_threshold = 20
@@ -65,6 +80,12 @@ min_importance = 0.1
 
 # Grace turns before a low-importance memory is deleted.
 delete_grace_turns = 200
+
+# Max memories degraded (one LLM call each) per maintenance cycle;
+# the rest are deferred to the next cycle (0 = unlimited).
+# Measured ~1.0-1.4s per call with disable_thinking=true, so 10 caps a
+# cycle at roughly 10-15s of degradation work.
+degrade_batch_limit = 10
 
 # Maximum character count for the user profile body.
 profile_max_chars = 2000

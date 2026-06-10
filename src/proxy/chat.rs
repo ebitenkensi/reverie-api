@@ -172,7 +172,14 @@ pub async fn handle(
 
     // Try injection pipeline if this is a valid turn.
     let modified_body = if let Some(user_content) = &user_input {
-        match try_injection(&state, user_content, request_model).await {
+        let injection_start = Instant::now();
+        let injection_result = try_injection(&state, user_content, request_model).await;
+        tracing::info!(
+            elapsed = ?injection_start.elapsed(),
+            injected = matches!(injection_result, Ok(Some(_))),
+            "injection pipeline finished"
+        );
+        match injection_result {
             Ok(Some(prompt)) => {
                 let original_messages = body
                     .get("messages")

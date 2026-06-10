@@ -27,7 +27,7 @@ pub fn build_meta_user_prompt(
 // Consolidation prompts (§7.6)
 
 /// System prompt for consolidation (§7.6).
-pub const CONSOLIDATION_SYSTEM_PROMPT: &str = "会話ログから、利用者に関する長期的に有用な事実・嗜好・出来事を抽出し、独立した記憶単位ごとに1文〜数文で要約せよ。出力はJSON文字列配列のみとする。";
+pub const CONSOLIDATION_SYSTEM_PROMPT: &str = "会話ログから、利用者に関する長期的に有用な事実・嗜好・出来事を抽出し、独立した記憶単位ごとに1文〜数文で要約せよ。明示されていない事実を推論で補わないこと。曖昧な指示語や愛称（例:「うちの子」）は解釈せず原文の表現のまま保持すること。出力はJSON文字列配列のみとする。";
 
 /// User prompt builder for consolidation (§7.6).
 pub fn build_consolidation_user_prompt(messages: &[(String, String)]) -> String {
@@ -51,7 +51,7 @@ pub fn build_degradation_user_prompt(summary: &str) -> String {
 // Profile update prompts (§7.8)
 
 /// System prompt for profile update (§7.8).
-pub const PROFILE_SYSTEM_PROMPT: &str = "現行の人物像に新しい記憶を統合し、指定された文字数以内の人物像記述として更新せよ。古い記述と矛盾する場合は新しい情報を優先せよ。本文のみを出力せよ。";
+pub const PROFILE_SYSTEM_PROMPT: &str = "現行の人物像に新しい記憶を統合し、指定された文字数以内の人物像記述として更新せよ。古い記述と矛盾する場合は新しい情報を優先せよ。記憶に明示されていない事実を推論で補わないこと。曖昧な指示語や愛称は解釈せず原文の表現のまま保持すること。本文のみを出力せよ。";
 
 /// User prompt builder for profile update (§7.8).
 pub fn build_profile_user_prompt(
