@@ -1,8 +1,8 @@
 //! Handler for `POST /v1/chat/completions`.
 //!
-//! Phase 2 adds turn detection: finding the last `role: "user"` message,
-//! incrementing the turn counter, and recording messages after the response.
-//! Injection of dynamic system prompts will be added in Phase 3.
+//! Phase 3 adds the full injection pipeline: embedding generation → similarity
+//! search → importance amplification → user profile retrieval → meta
+//! generation → inject() → forward modified request.
 
 use axum::body::Body;
 use axum::extract::State;
@@ -12,6 +12,9 @@ use serde_json::Value;
 use std::sync::Arc;
 
 use crate::error::AppError;
+use crate::inject;
+use crate::llm;
+use crate::memory::search;
 use crate::memory::store;
 use crate::AppState;
 
@@ -37,10 +40,107 @@ fn extract_assistant_content(response: &Value) -> Option<String> {
         .map(|s| s.to_string())
 }
 
+/// Attempt the full injection pipeline.
+///
+/// Returns `Ok(Some(meta_prompt))` if injection should be applied,
+/// `Ok(None)` if there are no memories to inject,
+/// `Err` if any step failed (caller should fall back to passthrough).
+async fn try_injection(
+    state: &AppState,
+    user_input: &str,
+    request_model: Option<&str>,
+) -> Result<Option<String>, AppError> {
+    // 1. Generate embedding.
+    let query_embedding = llm::client::generate_embedding(
+        &state.http_client,
+        &state.embedding_url,
+        &state.config.embedding.model,
+        &state.config.embedding.api_key,
+        user_input,
+    )
+    .await?;
+
+    // 2. Load all memories.
+    let memories = store::load_all_memories(&state.db).await?;
+
+    // 3. If no memories, skip injection entirely (FR-2.4).
+    if memories.is_empty() {
+        tracing::debug!("no memories found, skipping injection");
+        return Ok(None);
+    }
+
+    // 4. Decode embeddings and run top-K.
+    let memory_refs: Vec<(i64, Vec<f32>)> = memories
+        .iter()
+        .map(|m| (m.id, llm::client::decode_embedding(&m.embedding)))
+        .collect();
+    let hits = search::top_k(&query_embedding, &memory_refs, state.config.memory.top_k as usize);
+
+    // 5. If no hits with positive similarity, skip injection.
+    if hits.is_empty() || hits.iter().all(|(_, sim)| *sim <= 0.0) {
+        tracing::debug!("no relevant memories found, skipping injection");
+        return Ok(None);
+    }
+
+    // 6. Amplify importance for each hit.
+    for (id, _) in &hits {
+        if let Err(e) =
+            store::amplify_importance(&state.db, *id, state.config.memory.amplification).await
+        {
+            tracing::warn!("failed to amplify importance for memory {id}: {e}");
+        }
+    }
+
+    // 7. Load user profile.
+    let profile = store::get_latest_profile(&state.db).await?;
+
+    // 8. Build memory summaries (sorted by similarity desc, from hits).
+    let memory_summaries: Vec<String> = hits
+        .iter()
+        .filter_map(|(id, _)| memories.iter().find(|m| m.id == *id))
+        .map(|m| m.summary.clone())
+        .collect();
+
+    // 9. Determine model for meta generation.
+    let meta_model = if !state.config.meta.model.is_empty() {
+        state.config.meta.model.clone()
+    } else if let Some(model) = request_model {
+        model.to_string()
+    } else {
+        return Err(AppError::MetaGeneration(
+            "no model configured or provided for meta-generation".into(),
+        ));
+    };
+
+    // 10. Build prompts.
+    let system_prompt = llm::prompts::META_SYSTEM_PROMPT;
+    let user_prompt = llm::prompts::build_meta_user_prompt(
+        profile.as_ref().map(|p| p.body.as_str()),
+        &memory_summaries,
+        user_input,
+    );
+
+    // 11. Generate meta prompt.
+    let meta_prompt = llm::client::generate_meta(
+        &state.http_client,
+        &state.upstream_url,
+        &meta_model,
+        state.config.meta.temperature,
+        state.config.meta.max_tokens,
+        &state.config.upstream.api_key,
+        system_prompt,
+        &user_prompt,
+    )
+    .await?;
+
+    Ok(Some(meta_prompt))
+}
+
 /// Handle `POST /v1/chat/completions`.
 ///
 /// If `messages` contains a `role: "user"` entry, this is a valid turn:
-/// increment the counter, forward the request, record both messages.
+/// run the injection pipeline, forward the (possibly modified) request,
+/// and record messages after the response.
 /// Otherwise, passthrough without memory operations (FR-2.2).
 pub async fn handle(
     State(state): State<Arc<AppState>>,
@@ -50,15 +150,40 @@ pub async fn handle(
     Json(body): Json<Value>,
 ) -> Result<Response<Body>, AppError> {
     let messages = body.get("messages").and_then(|m| m.as_array());
-
-    // Determine if this is a valid turn.
     let user_input = messages.and_then(|m| find_user_input(m));
-
-    // Check if this is a streaming request.
+    let request_model = body.get("model").and_then(|v| v.as_str());
     let is_stream = body
         .get("stream")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
+
+    // Try injection pipeline if this is a valid turn.
+    let modified_body = if let Some(user_content) = &user_input {
+        match try_injection(&state, user_content, request_model).await {
+            Ok(Some(prompt)) => {
+                let original_messages = body
+                    .get("messages")
+                    .and_then(|m| m.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                let injected = inject::inject(original_messages, &prompt);
+                let mut new_body = body.clone();
+                new_body["messages"] = Value::Array(injected);
+                new_body
+            }
+            Ok(None) => {
+                // No memories found — no injection, but still a valid turn.
+                body.clone()
+            }
+            Err(e) => {
+                // Injection failed — log and fall back to original body (FR-2.7).
+                tracing::warn!("injection pipeline failed, skipping: {e}");
+                body.clone()
+            }
+        }
+    } else {
+        body
+    };
 
     let upstream_path = crate::upstream::build_url(&state.upstream_url, "chat/completions");
     let url = if let Some(query) = uri.query() {
@@ -69,7 +194,7 @@ pub async fn handle(
 
     let cleaned = super::clean_headers(&headers, state.config.upstream.api_key.as_str())?;
 
-    let body_bytes = serde_json::to_vec(&body)
+    let body_bytes = serde_json::to_vec(&modified_body)
         .map_err(|e| AppError::Upstream(Box::new(e)))?;
 
     let upstream_resp = state

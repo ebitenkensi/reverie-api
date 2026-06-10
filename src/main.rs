@@ -6,8 +6,10 @@
 
 mod config;
 mod error;
+mod inject;
 mod memory;
 mod proxy;
+mod llm;
 mod upstream;
 
 use anyhow::Context;
@@ -24,6 +26,8 @@ pub struct AppState {
     pub http_client: reqwest::Client,
     /// Normalised upstream base URL (e.g. `http://localhost:8080/v1`).
     pub upstream_url: String,
+    /// Normalised embedding base URL (e.g. `http://localhost:8080/v1`).
+    pub embedding_url: String,
     /// SQLite connection pool (WAL mode).
     pub db: SqlitePool,
 }
@@ -98,12 +102,14 @@ async fn main() -> anyhow::Result<()> {
     let http_client =
         upstream::build_client().context("failed to build HTTP client")?;
     let upstream_url = upstream::build_url(&config.upstream.chat_base_url, "");
+    let embedding_url = upstream::build_url(&config.embedding.base_url, "");
 
     // Build shared application state.
     let state = Arc::new(AppState {
         config: config.clone(),
         http_client,
         upstream_url,
+        embedding_url,
         db,
     });
 
