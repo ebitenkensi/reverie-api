@@ -180,11 +180,12 @@ impl SseAccumulator {
 
         while let Some(pos) = self.byte_buf.iter().position(|&b| b == b'\n') {
             let line_bytes: Vec<u8> = self.byte_buf.drain(..=pos).collect();
-            // Strip trailing \r if present.
+            // Strip the trailing \n (always present via drain) and \r if present.
+            let line_bytes = &line_bytes[..line_bytes.len() - 1];
             let line_bytes = if line_bytes.last() == Some(&b'\r') {
                 &line_bytes[..line_bytes.len() - 1]
             } else {
-                &line_bytes[..]
+                line_bytes
             };
             // Convert to String, replacing invalid sequences.
             let line = String::from_utf8_lossy(line_bytes);
@@ -216,5 +217,53 @@ impl SseAccumulator {
         if let Some(text) = content {
             self.accumulated.push_str(text);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn delta_line(text: &str) -> String {
+        format!(r#"data: {{"choices":[{{"delta":{{"content":"{text}"}}}}]}}"#)
+    }
+
+    #[test]
+    fn test_accumulator_lf_terminated_done() {
+        let mut acc = SseAccumulator::new();
+        let stream = format!("{}\n\n{}\n\ndata: [DONE]\n\n", delta_line("こん"), delta_line("にちは"));
+        acc.feed(stream.as_bytes());
+        assert!(acc.got_done);
+        assert_eq!(acc.accumulated, "こんにちは");
+    }
+
+    #[test]
+    fn test_accumulator_crlf_terminated_done() {
+        let mut acc = SseAccumulator::new();
+        let stream = format!("{}\r\n\r\ndata: [DONE]\r\n\r\n", delta_line("hi"));
+        acc.feed(stream.as_bytes());
+        assert!(acc.got_done);
+        assert_eq!(acc.accumulated, "hi");
+    }
+
+    #[test]
+    fn test_accumulator_no_done() {
+        let mut acc = SseAccumulator::new();
+        acc.feed(format!("{}\n\n", delta_line("partial")).as_bytes());
+        assert!(!acc.got_done);
+        assert_eq!(acc.accumulated, "partial");
+    }
+
+    #[test]
+    fn test_accumulator_utf8_split_across_chunks() {
+        let mut acc = SseAccumulator::new();
+        let stream = format!("{}\n\ndata: [DONE]\n\n", delta_line("猫"));
+        let bytes = stream.as_bytes();
+        // Split inside the multi-byte UTF-8 sequence of 猫.
+        let mid = stream.find('猫').unwrap() + 1;
+        acc.feed(&bytes[..mid]);
+        acc.feed(&bytes[mid..]);
+        assert!(acc.got_done);
+        assert_eq!(acc.accumulated, "猫");
     }
 }
