@@ -5,6 +5,8 @@
 
 mod config;
 mod error;
+mod proxy;
+mod upstream;
 
 use anyhow::Context;
 use axum::Router;
@@ -12,10 +14,13 @@ use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
 
 /// Shared application state accessible from all request handlers.
-#[allow(dead_code)]
-struct AppState {
+pub struct AppState {
     /// Loaded configuration (the DB pool will be added in Phase 2).
-    config: config::Config,
+    pub config: config::Config,
+    /// Shared HTTP client for upstream requests.
+    pub http_client: reqwest::Client,
+    /// Normalised upstream base URL (e.g. `http://localhost:8080/v1`).
+    pub upstream_url: String,
 }
 
 /// Health-check handler.
@@ -67,14 +72,24 @@ async fn main() -> anyhow::Result<()> {
     // Load configuration.
     let config = config::load().context("failed to load configuration")?;
 
+    // Build shared HTTP client.
+    let http_client =
+        upstream::build_client().context("failed to build HTTP client")?;
+    let upstream_url = upstream::build_url(&config.upstream.chat_base_url, "");
+
     // Build shared application state.
     let state = Arc::new(AppState {
         config: config.clone(),
+        http_client,
+        upstream_url,
     });
 
-    // Build the axum router with a single health-check route.
+    // Build the axum router.
+    // The chat route must be registered BEFORE the catch-all.
     let app = Router::new()
+        .route("/v1/chat/completions", axum::routing::post(proxy::chat::handle))
         .route("/health", axum::routing::get(health_check))
+        .route("/v1/{*path}", axum::routing::any(proxy::passthrough::handle))
         .with_state(state);
 
     // Bind and serve.

@@ -266,25 +266,33 @@ struct Cli {
 // Helpers for env-var parsing
 // ---------------------------------------------------------------------------
 
-/// Parse an env-var string into `T`, returning `true` and updating the field
-/// on success.
-fn override_u32(field: &mut u32, val: String) -> bool {
-    if let Ok(parsed) = val.parse::<u32>() {
-        *field = parsed;
-        true
-    } else {
-        false
+/// Parse an env-var string into `u32`, updating the field on success.
+/// Logs a warning on parse failure.
+fn override_u32(field: &mut u32, name: &str, val: &str) -> bool {
+    match val.parse::<u32>() {
+        Ok(parsed) => {
+            *field = parsed;
+            true
+        }
+        Err(e) => {
+            tracing::warn!("ignoring env var {name}: failed to parse {val:?} as u32: {e}");
+            false
+        }
     }
 }
 
-/// Parse an env-var string into `f64`, returning `true` and updating the
-/// field on success.
-fn override_f64(field: &mut f64, val: String) -> bool {
-    if let Ok(parsed) = val.parse::<f64>() {
-        *field = parsed;
-        true
-    } else {
-        false
+/// Parse an env-var string into `f64`, updating the field on success.
+/// Logs a warning on parse failure.
+fn override_f64(field: &mut f64, name: &str, val: &str) -> bool {
+    match val.parse::<f64>() {
+        Ok(parsed) => {
+            *field = parsed;
+            true
+        }
+        Err(e) => {
+            tracing::warn!("ignoring env var {name}: failed to parse {val:?} as f64: {e}");
+            false
+        }
     }
 }
 
@@ -328,55 +336,43 @@ fn apply_env_overrides(config: &mut Config) {
     if let Ok(val) = std::env::var("REVERIE_META_MODEL") {
         config.meta.model = val;
     }
-    if let Ok(val) = std::env::var("REVERIE_META_TEMPERATURE")
-        && override_f64(&mut config.meta.temperature, val)
-    {
+    if let Ok(val) = std::env::var("REVERIE_META_TEMPERATURE") {
+        override_f64(&mut config.meta.temperature, "REVERIE_META_TEMPERATURE", &val);
     }
-    if let Ok(val) = std::env::var("REVERIE_META_MAX_TOKENS")
-        && override_u32(&mut config.meta.max_tokens, val)
-    {
+    if let Ok(val) = std::env::var("REVERIE_META_MAX_TOKENS") {
+        override_u32(&mut config.meta.max_tokens, "REVERIE_META_MAX_TOKENS", &val);
     }
 
     // -- Memory --
-    if let Ok(val) = std::env::var("REVERIE_MEMORY_TOP_K")
-        && override_u32(&mut config.memory.top_k, val)
-    {
+    if let Ok(val) = std::env::var("REVERIE_MEMORY_TOP_K") {
+        override_u32(&mut config.memory.top_k, "REVERIE_MEMORY_TOP_K", &val);
     }
-    if let Ok(val) = std::env::var("REVERIE_MEMORY_MAINTENANCE_THRESHOLD")
-        && override_u32(&mut config.memory.maintenance_threshold, val)
-    {
+    if let Ok(val) = std::env::var("REVERIE_MEMORY_MAINTENANCE_THRESHOLD") {
+        override_u32(&mut config.memory.maintenance_threshold, "REVERIE_MEMORY_MAINTENANCE_THRESHOLD", &val);
     }
-    if let Ok(val) = std::env::var("REVERIE_MEMORY_INITIAL_IMPORTANCE")
-        && override_f64(&mut config.memory.initial_importance, val)
-    {
+    if let Ok(val) = std::env::var("REVERIE_MEMORY_INITIAL_IMPORTANCE") {
+        override_f64(&mut config.memory.initial_importance, "REVERIE_MEMORY_INITIAL_IMPORTANCE", &val);
     }
-    if let Ok(val) = std::env::var("REVERIE_MEMORY_AMPLIFICATION")
-        && override_f64(&mut config.memory.amplification, val)
-    {
+    if let Ok(val) = std::env::var("REVERIE_MEMORY_AMPLIFICATION") {
+        override_f64(&mut config.memory.amplification, "REVERIE_MEMORY_AMPLIFICATION", &val);
     }
-    if let Ok(val) = std::env::var("REVERIE_MEMORY_DECAY_RATE")
-        && override_f64(&mut config.memory.decay_rate, val)
-    {
+    if let Ok(val) = std::env::var("REVERIE_MEMORY_DECAY_RATE") {
+        override_f64(&mut config.memory.decay_rate, "REVERIE_MEMORY_DECAY_RATE", &val);
     }
-    if let Ok(val) = std::env::var("REVERIE_MEMORY_DECAY_AFTER_TURNS")
-        && override_u32(&mut config.memory.decay_after_turns, val)
-    {
+    if let Ok(val) = std::env::var("REVERIE_MEMORY_DECAY_AFTER_TURNS") {
+        override_u32(&mut config.memory.decay_after_turns, "REVERIE_MEMORY_DECAY_AFTER_TURNS", &val);
     }
-    if let Ok(val) = std::env::var("REVERIE_MEMORY_DEGRADE_THRESHOLD")
-        && override_f64(&mut config.memory.degrade_threshold, val)
-    {
+    if let Ok(val) = std::env::var("REVERIE_MEMORY_DEGRADE_THRESHOLD") {
+        override_f64(&mut config.memory.degrade_threshold, "REVERIE_MEMORY_DEGRADE_THRESHOLD", &val);
     }
-    if let Ok(val) = std::env::var("REVERIE_MEMORY_MIN_IMPORTANCE")
-        && override_f64(&mut config.memory.min_importance, val)
-    {
+    if let Ok(val) = std::env::var("REVERIE_MEMORY_MIN_IMPORTANCE") {
+        override_f64(&mut config.memory.min_importance, "REVERIE_MEMORY_MIN_IMPORTANCE", &val);
     }
-    if let Ok(val) = std::env::var("REVERIE_MEMORY_DELETE_GRACE_TURNS")
-        && override_u32(&mut config.memory.delete_grace_turns, val)
-    {
+    if let Ok(val) = std::env::var("REVERIE_MEMORY_DELETE_GRACE_TURNS") {
+        override_u32(&mut config.memory.delete_grace_turns, "REVERIE_MEMORY_DELETE_GRACE_TURNS", &val);
     }
-    if let Ok(val) = std::env::var("REVERIE_MEMORY_PROFILE_MAX_CHARS")
-        && override_u32(&mut config.memory.profile_max_chars, val)
-    {
+    if let Ok(val) = std::env::var("REVERIE_MEMORY_PROFILE_MAX_CHARS") {
+        override_u32(&mut config.memory.profile_max_chars, "REVERIE_MEMORY_PROFILE_MAX_CHARS", &val);
     }
 }
 
