@@ -1,0 +1,70 @@
+# reverie-api configuration file
+#
+# Copy this to config.toml and adjust as needed.
+# Environment variables REVERIE_<SECTION>_<KEY> override TOML values.
+# E.g. REVERIE_UPSTREAM_CHAT_BASE_URL overrides upstream.chat_base_url.
+
+[server]
+# Address and port to listen on.
+listen = "127.0.0.1:8087"
+
+# Path to the SQLite database file.
+db_path = "./reverie.db"
+
+[upstream]
+# Base URL of the upstream OpenAI-compatible chat-completion API.
+chat_base_url = "http://localhost:8080/v1"
+
+# API key for the upstream. Empty = no Authorization header.
+api_key = ""
+
+[embedding]
+# Base URL of the embedding API (OpenAI-compatible /v1/embeddings).
+base_url = "http://localhost:8080/v1"
+
+# Model name for embedding generation.
+model = "qwen3-embedding"
+
+# API key for the embedding endpoint. Empty = no Authorization header.
+api_key = ""
+
+[meta]
+# Model override for meta-generation. Empty = use client request's model.
+model = ""
+
+# Temperature for meta-generation calls (dynamic system prompt synthesis).
+temperature = 0.3
+
+# Max tokens for meta-generation responses.
+max_tokens = 512
+
+[memory]
+# Number of top-K memories to retrieve during similarity search.
+top_k = 3
+
+# Number of un-consolidated messages before triggering maintenance.
+maintenance_threshold = 20
+
+# Default importance assigned to newly created memories (0.0..=1.0).
+initial_importance = 0.5
+
+# Importance increment on memory retrieval (added on top, max 1.0).
+amplification = 0.05
+
+# Multiplicative decay factor applied during maintenance (0.0..=1.0).
+decay_rate = 0.95
+
+# Turns after which decay begins for a memory.
+decay_after_turns = 50
+
+# Importance threshold below which a memory enters degradation stage.
+degrade_threshold = 0.3
+
+# Minimum importance before a memory is eligible for deletion.
+min_importance = 0.1
+
+# Grace turns before a low-importance memory is deleted.
+delete_grace_turns = 200
+
+# Maximum character count for the user profile body.
+profile_max_chars = 2000
