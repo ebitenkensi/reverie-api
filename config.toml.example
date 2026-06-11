@@ -30,6 +30,10 @@ api_key = ""
 
 [meta]
 # Model override for meta-generation. Empty = use client request's model.
+# WARNING: background jobs (consolidation, degradation) have no client
+# request to inherit a model from — with an empty value they are silently
+# skipped and no memories are ever created. Set this explicitly unless you
+# only want injection.
 model = ""
 
 # Temperature for meta-generation calls (dynamic system prompt synthesis).
@@ -46,9 +50,14 @@ max_tokens = 512
 disable_thinking = false
 
 # Meta-generation synthesis mode: "llm" or "template".
-# - "llm" (default): synthesize a meta-prompt via LLM call (~1.5-2s latency).
-# - "template": construct prompt from a fixed template without LLM (~0.5s).
-#   Lower latency but less nuanced. Template mode does not require a meta model.
+# - "llm" (default): synthesize a meta-prompt via LLM call.
+# - "template": construct prompt from a fixed template without LLM.
+#   Template mode does not require a meta model for injection (background
+#   consolidation still needs one) and removes the meta-LLM call from the
+#   injection path entirely: measured median latency 1.8s vs 3.8s for "llm"
+#   (30-turn E2E, 2026-06-11), i.e. injection cost ~= embedding cost alone.
+#   E2E quality comparison found no degradation: memories were woven into
+#   replies equally well in both modes.
 synthesis = "llm"
 
 [memory]
@@ -56,11 +65,16 @@ synthesis = "llm"
 top_k = 3
 
 # Minimum cosine similarity for a memory to be injected (0.0 = disabled).
-# The useful value depends on the embedding model. Calibrated with
-# Qwen3-VL-Embedding-8B (24-turn E2E, n=60 candidates): unrelated queries
-# scored 0.38-0.54 (mostly <= 0.47), genuinely related ones 0.60-0.71.
-# Recommended: 0.5 (moderate). Use 0.55 to cut nearly all noise at the
-# cost of dropping some weakly-related hits.
+# The useful value depends on the embedding model AND its quantization.
+# Calibrated twice with Qwen3-VL-Embedding-8B Q2_K (use scripts/calibrate.py
+# on a debug-level server log to recalibrate):
+# - 2026-06-11 production-decay E2E, 30 turns, n=57, no degraded memories:
+#   unrelated queries scored 0.34-0.46 (p90 0.43), best hit of genuinely
+#   related ones 0.48-0.88.
+# Recommended: 0.5 (confirmed by both calibrations; zero noise passes).
+# Use 0.47 for higher recall — it keeps weakly-related hits (~0.48) but
+# the margin over unrelated noise (max 0.46) is razor thin.
+# Do NOT go to 0.55: it was observed to drop genuinely related hits (0.51).
 similarity_threshold = 0.5
 
 # Number of un-consolidated messages before triggering maintenance.
@@ -97,8 +111,12 @@ degrade_batch_limit = 10
 # consolidation. If a new summary's embedding matches an existing memory
 # at or above this threshold, the existing memory is re-activated with
 # the new summary instead of creating a duplicate. Calibrated with
-# Qwen3-VL-Embedding-8B; 0.85 is a conservative starting point.
-merge_threshold = 0.85
+# Qwen3-VL-Embedding-8B Q2_K (30-turn E2E, 2026-06-11, pairwise similarity
+# of 19 stored memories): true duplicates scored 0.73-0.92 while distinct
+# facts about the same topic topped out at 0.73. At the old value 0.85
+# three duplicate pairs (0.80-0.84) escaped merging. 0.80 keeps a 0.07
+# margin above the distinct-fact ceiling.
+merge_threshold = 0.80
 
 # Maximum character count for the user profile body.
 profile_max_chars = 2000
