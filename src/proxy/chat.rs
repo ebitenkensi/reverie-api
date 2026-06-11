@@ -47,7 +47,8 @@ fn extract_assistant_content(response: &Value) -> Option<String> {
 /// Attempt the full injection pipeline.
 ///
 /// Returns `Ok(Some(meta_prompt))` if injection should be applied,
-/// `Ok(None)` if there are no memories to inject,
+/// `Ok(None)` if there are no memories to inject or the LLM synthesis
+/// judged none of them relevant to the current turn,
 /// `Err` if any step failed (caller should fall back to passthrough).
 async fn try_injection(
     state: &AppState,
@@ -127,11 +128,11 @@ async fn try_injection(
     // 9. Generate meta prompt via LLM or template.
     let meta_prompt = if state.config.meta.synthesis == "template" {
         // Template mode: no LLM call, construct directly from structured data.
-        llm::prompts::build_template_meta_prompt(
+        Some(llm::prompts::build_template_meta_prompt(
             profile.as_ref().map(|p| p.body.as_str()),
             &memory_summaries,
             user_input,
-        )
+        ))
     } else {
         // LLM mode (default): synthesize via chat completion.
         let meta_model = if !state.config.meta.model.is_empty() {
@@ -151,7 +152,7 @@ async fn try_injection(
             user_input,
         );
 
-        llm::client::generate_meta(
+        let raw = llm::client::generate_meta(
             &state.http_client,
             &state.upstream_url,
             &meta_model,
@@ -162,10 +163,15 @@ async fn try_injection(
             system_prompt,
             &user_prompt,
         )
-        .await?
+        .await?;
+        let normalized = llm::prompts::normalize_meta_output(&raw);
+        if normalized.is_none() {
+            tracing::debug!("meta synthesis judged memories irrelevant, skipping injection");
+        }
+        normalized
     };
 
-    Ok(Some(meta_prompt))
+    Ok(meta_prompt)
 }
 
 /// Handle `POST /v1/chat/completions`.

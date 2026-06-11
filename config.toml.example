@@ -66,15 +66,19 @@ top_k = 3
 
 # Minimum cosine similarity for a memory to be injected (0.0 = disabled).
 # The useful value depends on the embedding model AND its quantization.
-# Calibrated twice with Qwen3-VL-Embedding-8B Q2_K (use scripts/calibrate.py
-# on a debug-level server log to recalibrate):
-# - 2026-06-11 production-decay E2E, 30 turns, n=57, no degraded memories:
+# Calibrated with Qwen3-VL-Embedding-8B (use scripts/calibrate.py on a
+# debug-level server log to recalibrate):
+# - Q2_K, 2026-06-11 production-decay E2E, 30 turns, n=57:
 #   unrelated queries scored 0.34-0.46 (p90 0.43), best hit of genuinely
-#   related ones 0.48-0.88.
-# Recommended: 0.5 (confirmed by both calibrations; zero noise passes).
-# Use 0.47 for higher recall — it keeps weakly-related hits (~0.48) but
-# the margin over unrelated noise (max 0.46) is razor thin.
-# Do NOT go to 0.55: it was observed to drop genuinely related hits (0.51).
+#   related ones 0.48-0.88 — separation margin a razor-thin 0.011.
+# - Q8_0, 2026-06-11 threshold-disabled E2E, 12 turns, n=24:
+#   unrelated max 0.464 (unchanged), related best hits 0.52-0.66 —
+#   margin widened ~5x to 0.060. Quantization mainly lifts related scores.
+# Recommended: 0.5 with Q8_0 (sits mid-gap). Prefer Q8_0 (or at least Q4+)
+# for the embedding model: Q2_K compresses the dynamic range and leaves the
+# 0.5 threshold one noise-hit away from leaking unrelated memories.
+# Do NOT go to 0.55: it drops genuinely related hits (0.51-0.52 observed
+# on both quantizations).
 similarity_threshold = 0.5
 
 # Number of un-consolidated messages before triggering maintenance.

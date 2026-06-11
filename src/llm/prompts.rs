@@ -1,7 +1,7 @@
 //! Prompt constants and builders for meta-generation.
 
 /// System prompt for meta-generation (§7.3).
-pub const META_SYSTEM_PROMPT: &str = "あなたは会話アシスタントの記憶担当である。以下の人物像と関連記憶をもとに、アシスタントが応答時に踏まえるべき背景情報を簡潔な指示文として出力せよ。指示文のみを出力し、前置きや説明を含めないこと。";
+pub const META_SYSTEM_PROMPT: &str = "あなたは会話アシスタントの記憶担当である。以下の人物像と関連記憶をもとに、アシスタントが応答時に踏まえるべき背景情報を簡潔な指示文として出力せよ。人物像と記憶は背景情報であり、当ターン入力に直接関連する事項のみを指示に含めること。応答のスタイルを変えるためのものではないため、関連しない要素を比喩や話題として持ち込ませないこと。当ターン入力に関連する事項がなければ「特になし」とだけ出力せよ。指示文のみを出力し、前置きや説明を含めないこと。";
 
 /// Build the user prompt for meta-generation (§7.3).
 ///
@@ -48,8 +48,21 @@ pub fn build_template_meta_prompt(
     }
 
     format!(
-        "以下の情報を応答の参考にすること。\n\n## 人物像\n{profile_text}\n\n## 関連記憶\n{memories_text}\n\n## 当ターン入力\n{user_input}"
+        "以下の情報は背景情報である。当ターン入力に直接関連する場合のみ参照し、関連しない要素を応答のスタイル・比喩・話題に持ち込まないこと。\n\n## 人物像\n{profile_text}\n\n## 関連記憶\n{memories_text}\n\n## 当ターン入力\n{user_input}"
     )
+}
+
+/// Normalize LLM-synthesized meta output into an injectable prompt.
+///
+/// The meta system prompt instructs the model to answer 「特になし」 when
+/// nothing in the profile/memories relates to the current turn. Injecting
+/// that literal (or an empty string) as a system message is pure noise, so
+/// both are normalized to `None` (= skip injection).
+pub fn normalize_meta_output(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    let is_no_op = trimmed.is_empty()
+        || matches!(trimmed.trim_end_matches(['。', '.']), "特になし" | "特にありません");
+    (!is_no_op).then(|| trimmed.to_string())
 }
 
 // Consolidation prompts (§7.6)
@@ -69,7 +82,7 @@ pub fn build_consolidation_user_prompt(messages: &[(String, String)]) -> String 
 // Degradation prompts (§7.7)
 
 /// System prompt for degradation/obfuscation (§7.7).
-pub const DEGRADATION_SYSTEM_PROMPT: &str = "以下の記憶を、細部（固有名詞・数値・日時）を落としたおぼろげな記憶の文面に書き換えよ。書き換え後の文面のみを出力せよ。";
+pub const DEGRADATION_SYSTEM_PROMPT: &str = "以下の記憶を、細部（固有名詞・数値・日時）を落としたおぼろげな記憶の文面に書き換えよ。人物に関する記述は主語「ユーザー」を明示して保持すること（例: 「飼い猫は〜」→「ユーザーの猫は〜」）。書き換え後の文面のみを出力せよ。";
 
 /// User prompt builder for degradation (§7.7).
 pub fn build_degradation_user_prompt(summary: &str) -> String {
@@ -136,7 +149,7 @@ mod tests {
         let memories = vec!["cat memory".to_string(), "dog memory".to_string()];
         let user_input = "hello";
         let prompt = build_template_meta_prompt(profile, &memories, user_input);
-        assert!(prompt.contains("以下の情報を応答の参考にすること。"));
+        assert!(prompt.contains("以下の情報は背景情報である。"));
         assert!(prompt.contains("## 人物像"));
         assert!(prompt.contains("user likes cats"));
         assert!(prompt.contains("## 関連記憶"));
@@ -150,7 +163,7 @@ mod tests {
     fn test_build_template_meta_prompt_without_profile() {
         let memories = vec!["memory1".to_string()];
         let prompt = build_template_meta_prompt(None, &memories, "hi");
-        assert!(prompt.contains("以下の情報を応答の参考にすること。"));
+        assert!(prompt.contains("以下の情報は背景情報である。"));
         assert!(prompt.contains("（人物像はまだありません）"));
         assert!(prompt.contains("- memory1"));
     }
@@ -158,7 +171,7 @@ mod tests {
     #[test]
     fn test_build_template_meta_prompt_empty_memories() {
         let prompt = build_template_meta_prompt(Some("profile"), &[], "hi");
-        assert!(prompt.contains("以下の情報を応答の参考にすること。"));
+        assert!(prompt.contains("以下の情報は背景情報である。"));
         assert!(prompt.contains("## 人物像"));
         assert!(prompt.contains("profile"));
         assert!(prompt.contains("## 関連記憶\n\n\n## 当ターン入力"));
@@ -168,6 +181,35 @@ mod tests {
     fn test_build_template_meta_prompt_no_profile_no_memories() {
         let prompt = build_template_meta_prompt(None, &[], "hi");
         assert_eq!(prompt, "関連する長期記憶はない。当ターン入力: hi");
+    }
+
+    #[test]
+    fn test_normalize_meta_output_passthrough() {
+        assert_eq!(
+            normalize_meta_output("  ユーザーは猫を飼っている。  "),
+            Some("ユーザーは猫を飼っている。".to_string())
+        );
+    }
+
+    #[test]
+    fn test_normalize_meta_output_empty() {
+        assert_eq!(normalize_meta_output(""), None);
+        assert_eq!(normalize_meta_output("   \n\t "), None);
+    }
+
+    #[test]
+    fn test_normalize_meta_output_no_op_literals() {
+        assert_eq!(normalize_meta_output("特になし"), None);
+        assert_eq!(normalize_meta_output("特になし。"), None);
+        assert_eq!(normalize_meta_output(" 特になし。\n"), None);
+        assert_eq!(normalize_meta_output("特にありません。"), None);
+    }
+
+    #[test]
+    fn test_normalize_meta_output_not_a_prefix_match() {
+        // 「特になし」で始まるが続きがある場合は有効な指示文として通す。
+        let s = "特になし、と言いたいところだがユーザーは猫を飼っている。";
+        assert_eq!(normalize_meta_output(s), Some(s.to_string()));
     }
 
     #[test]
