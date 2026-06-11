@@ -87,6 +87,13 @@ async fn main() -> anyhow::Result<()> {
     // Load configuration.
     let config = config::load().context("failed to load configuration")?;
 
+    if config.meta.model.is_empty() {
+        tracing::warn!(
+            "meta.model is not configured — consolidation and degradation will be skipped. \
+             Set meta.model in config or REVERIE_META_MODEL env var to enable memory creation."
+        );
+    }
+
     // Open SQLite pool and apply migrations. `create_if_missing` lets the
     // first run bootstrap a fresh database file instead of failing with
     // "unable to open database file" (SQLITE code 14).

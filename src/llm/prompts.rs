@@ -55,7 +55,7 @@ pub fn build_template_meta_prompt(
 // Consolidation prompts (§7.6)
 
 /// System prompt for consolidation (§7.6).
-pub const CONSOLIDATION_SYSTEM_PROMPT: &str = "会話ログから、利用者に関する長期的に有用な事実・嗜好・出来事を抽出し、独立した記憶単位ごとに1文〜数文で要約せよ。明示されていない事実を推論で補わないこと。曖昧な指示語や愛称（例:「うちの子」）は解釈せず原文の表現のまま保持すること。出力はJSON文字列配列のみとする。";
+pub const CONSOLIDATION_SYSTEM_PROMPT: &str = "会話ログから、利用者に関する長期的に有用な事実・嗜好・出来事を抽出し、独立した記憶単位ごとに1文〜数文で要約せよ。明示されていない事実を推論で補わないこと。曖昧な指示語や愛称（例:「うちの子」）は解釈せず原文の表現のまま保持すること。要約の主語は「ユーザー」で統一すること（例: 「飼い主は猫を飼っている」→「ユーザーは猫を飼っている」）。出力はJSON文字列配列のみとする。";
 
 /// User prompt builder for consolidation (§7.6).
 pub fn build_consolidation_user_prompt(messages: &[(String, String)]) -> String {

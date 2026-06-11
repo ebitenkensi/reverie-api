@@ -32,6 +32,7 @@ fn find_user_input(messages: &[Value]) -> Option<String> {
 }
 
 /// Extract the assistant content string from a non-streaming response.
+/// Returns `None` when the content is empty or whitespace-only.
 fn extract_assistant_content(response: &Value) -> Option<String> {
     response
         .get("choices")
@@ -39,6 +40,7 @@ fn extract_assistant_content(response: &Value) -> Option<String> {
         .and_then(|c| c.get("message"))
         .and_then(|m| m.get("content"))
         .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
         .map(|s| s.to_string())
 }
 
@@ -321,15 +323,19 @@ async fn handle_sse_with_turn(
                     tracing::error!("failed to insert user message: {e}");
                     return;
                 }
-                if let Err(e) = store::insert_message(&db, "assistant", &assistant_content).await
-                {
-                    tracing::error!("failed to insert assistant message: {e}");
-                    return;
-                }
-                tracing::info!(turn, elapsed = ?start.elapsed(), "turn completed (stream)");
+                if assistant_content.trim().is_empty() {
+                    tracing::warn!(turn, "empty assistant content in stream response, user message recorded without assistant");
+                } else {
+                    if let Err(e) = store::insert_message(&db, "assistant", &assistant_content).await
+                    {
+                        tracing::error!("failed to insert assistant message: {e}");
+                        return;
+                    }
+                    tracing::info!(turn, elapsed = ?start.elapsed(), "turn completed (stream)");
 
-                // Check maintenance threshold.
-                check_maintenance_threshold(&state_for_task).await;
+                    // Check maintenance threshold.
+                    check_maintenance_threshold(&state_for_task).await;
+                }
             }
             Ok(None) => {
                 // Client disconnected or stream error — discard (§7.4).
@@ -423,5 +429,74 @@ async fn check_maintenance_threshold(state: &Arc<AppState>) {
         Err(e) => {
             tracing::error!("failed to count unconsolidated messages: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extract_assistant_content_normal() {
+        let response = json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": "Hello, how can I help you?"
+                    }
+                }
+            ]
+        });
+        assert_eq!(
+            extract_assistant_content(&response),
+            Some("Hello, how can I help you?".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_assistant_content_empty_string() {
+        let response = json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": ""
+                    }
+                }
+            ]
+        });
+        assert_eq!(extract_assistant_content(&response), None);
+    }
+
+    #[test]
+    fn extract_assistant_content_whitespace_only() {
+        let response = json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": "   \n  \t  "
+                    }
+                }
+            ]
+        });
+        assert_eq!(extract_assistant_content(&response), None);
+    }
+
+    #[test]
+    fn extract_assistant_content_missing_field() {
+        let response = json!({
+            "choices": [
+                {
+                    "message": {}
+                }
+            ]
+        });
+        assert_eq!(extract_assistant_content(&response), None);
+    }
+
+    #[test]
+    fn extract_assistant_content_missing_choices() {
+        let response = json!({});
+        assert_eq!(extract_assistant_content(&response), None);
     }
 }
