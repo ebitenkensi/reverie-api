@@ -45,6 +45,12 @@ max_tokens = 512
 # measured with gemma-4-12b).
 disable_thinking = false
 
+# Meta-generation synthesis mode: "llm" or "template".
+# - "llm" (default): synthesize a meta-prompt via LLM call (~1.5-2s latency).
+# - "template": construct prompt from a fixed template without LLM (~0.5s).
+#   Lower latency but less nuanced. Template mode does not require a meta model.
+synthesis = "llm"
+
 [memory]
 # Number of top-K memories to retrieve during similarity search.
 top_k = 3
@@ -86,6 +92,13 @@ delete_grace_turns = 200
 # Measured ~1.0-1.4s per call with disable_thinking=true, so 10 caps a
 # cycle at roughly 10-15s of degradation work.
 degrade_batch_limit = 10
+
+# Cosine similarity threshold for detecting duplicate memories during
+# consolidation. If a new summary's embedding matches an existing memory
+# at or above this threshold, the existing memory is re-activated with
+# the new summary instead of creating a duplicate. Calibrated with
+# Qwen3-VL-Embedding-8B; 0.85 is a conservative starting point.
+merge_threshold = 0.85
 
 # Maximum character count for the user profile body.
 profile_max_chars = 2000

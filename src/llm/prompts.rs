@@ -24,6 +24,34 @@ pub fn build_meta_user_prompt(
     )
 }
 
+/// Build a template-based meta prompt (no LLM call).
+///
+/// Used when `config.meta.synthesis == "template"`. Produces a structured
+/// prompt that directly references the profile, memories, and user input,
+/// without any LLM synthesis step.
+pub fn build_template_meta_prompt(
+    profile: Option<&str>,
+    memory_summaries: &[String],
+    user_input: &str,
+) -> String {
+    let profile_text = profile.unwrap_or("（人物像はまだありません）");
+
+    let memories_text = memory_summaries
+        .iter()
+        .map(|s| format!("- {s}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // When no profile and no memories, emit a minimal prompt.
+    if profile_text == "（人物像はまだありません）" && memory_summaries.is_empty() {
+        return format!("関連する長期記憶はない。当ターン入力: {user_input}");
+    }
+
+    format!(
+        "以下の情報を応答の参考にすること。\n\n## 人物像\n{profile_text}\n\n## 関連記憶\n{memories_text}\n\n## 当ターン入力\n{user_input}"
+    )
+}
+
 // Consolidation prompts (§7.6)
 
 /// System prompt for consolidation (§7.6).
@@ -100,6 +128,46 @@ mod tests {
     fn test_build_meta_user_prompt_empty_memories() {
         let prompt = build_meta_user_prompt(Some("profile"), &[], "hi");
         assert!(prompt.contains("## 関連記憶\n\n\n## 当ターン入力"));
+    }
+
+    #[test]
+    fn test_build_template_meta_prompt_with_profile() {
+        let profile = Some("user likes cats");
+        let memories = vec!["cat memory".to_string(), "dog memory".to_string()];
+        let user_input = "hello";
+        let prompt = build_template_meta_prompt(profile, &memories, user_input);
+        assert!(prompt.contains("以下の情報を応答の参考にすること。"));
+        assert!(prompt.contains("## 人物像"));
+        assert!(prompt.contains("user likes cats"));
+        assert!(prompt.contains("## 関連記憶"));
+        assert!(prompt.contains("- cat memory"));
+        assert!(prompt.contains("- dog memory"));
+        assert!(prompt.contains("## 当ターン入力"));
+        assert!(prompt.contains("hello"));
+    }
+
+    #[test]
+    fn test_build_template_meta_prompt_without_profile() {
+        let memories = vec!["memory1".to_string()];
+        let prompt = build_template_meta_prompt(None, &memories, "hi");
+        assert!(prompt.contains("以下の情報を応答の参考にすること。"));
+        assert!(prompt.contains("（人物像はまだありません）"));
+        assert!(prompt.contains("- memory1"));
+    }
+
+    #[test]
+    fn test_build_template_meta_prompt_empty_memories() {
+        let prompt = build_template_meta_prompt(Some("profile"), &[], "hi");
+        assert!(prompt.contains("以下の情報を応答の参考にすること。"));
+        assert!(prompt.contains("## 人物像"));
+        assert!(prompt.contains("profile"));
+        assert!(prompt.contains("## 関連記憶\n\n\n## 当ターン入力"));
+    }
+
+    #[test]
+    fn test_build_template_meta_prompt_no_profile_no_memories() {
+        let prompt = build_template_meta_prompt(None, &[], "hi");
+        assert_eq!(prompt, "関連する長期記憶はない。当ターン入力: hi");
     }
 
     #[test]

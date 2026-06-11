@@ -175,6 +175,14 @@ pub struct MetaConfig {
     /// real answer, which otherwise exhausts `max_tokens` and yields empty
     /// content. Off by default to preserve standard OpenAI compatibility.
     pub disable_thinking: bool,
+    /// Meta-generation synthesis mode: "llm" (default) or "template".
+    ///
+    /// - "llm": Call the LLM to synthesize a meta-prompt from profile + memories
+    ///   + user input. Higher quality but adds ~1.5-2s latency per injection.
+    /// - "template": Construct the injection prompt from a fixed template without
+    ///   any LLM call. Reduces injection latency to embedding-generation time only
+    ///   (~0.5s). Recommended when low latency is prioritized over nuanced prompts.
+    pub synthesis: String,
 }
 
 impl Default for MetaConfig {
@@ -184,6 +192,7 @@ impl Default for MetaConfig {
             temperature: 0.3,
             max_tokens: 512,
             disable_thinking: false,
+            synthesis: "llm".into(),
         }
     }
 }
@@ -219,6 +228,11 @@ pub struct MemoryConfig {
     /// Maximum number of memories to degrade per maintenance cycle.
     /// 0 means no limit (process all eligible memories in one cycle).
     pub degrade_batch_limit: u32,
+    /// Cosine similarity threshold for merging duplicate memories during
+    /// consolidation. If a new summary's embedding matches an existing memory
+    /// at or above this threshold, the existing memory is re-activated instead
+    /// of creating a duplicate.
+    pub merge_threshold: f64,
 }
 
 impl Default for MemoryConfig {
@@ -236,6 +250,7 @@ impl Default for MemoryConfig {
             delete_grace_turns: 200,
             profile_max_chars: 2000,
             degrade_batch_limit: 0,
+            merge_threshold: 0.85,
         }
     }
 }
@@ -376,6 +391,9 @@ fn apply_env_overrides(config: &mut Config) {
     if let Ok(val) = std::env::var("REVERIE_META_DISABLE_THINKING") {
         override_bool(&mut config.meta.disable_thinking, "REVERIE_META_DISABLE_THINKING", &val);
     }
+    if let Ok(val) = std::env::var("REVERIE_META_SYNTHESIS") {
+        config.meta.synthesis = val;
+    }
 
     // -- Memory --
     if let Ok(val) = std::env::var("REVERIE_MEMORY_TOP_K") {
@@ -414,6 +432,9 @@ fn apply_env_overrides(config: &mut Config) {
     if let Ok(val) = std::env::var("REVERIE_MEMORY_DEGRADE_BATCH_LIMIT") {
         override_u32(&mut config.memory.degrade_batch_limit, "REVERIE_MEMORY_DEGRADE_BATCH_LIMIT", &val);
     }
+    if let Ok(val) = std::env::var("REVERIE_MEMORY_MERGE_THRESHOLD") {
+        override_f64(&mut config.memory.merge_threshold, "REVERIE_MEMORY_MERGE_THRESHOLD", &val);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -445,6 +466,16 @@ pub fn load() -> Result<Config, ConfigError> {
 
     let mut config: Config = toml::from_str(&content)?;
     apply_env_overrides(&mut config);
+
+    // Validate enum-like string fields.
+    if !matches!(config.meta.synthesis.as_str(), "llm" | "template") {
+        tracing::warn!(
+            "meta.synthesis = {:?} is not recognized; expected \"llm\" or \"template\". \
+             Falling back to \"llm\".",
+            config.meta.synthesis
+        );
+        config.meta.synthesis = "llm".into();
+    }
 
     Ok(config)
 }

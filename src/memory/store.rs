@@ -219,21 +219,56 @@ pub async fn delete_memory(pool: &SqlitePool, id: i64) -> Result<(), AppError> {
     Ok(())
 }
 
-/// Update a memory's summary, resolution, and embedding (used after degradation).
+/// Update a degraded memory's summary and set resolution=1, keeping the
+/// original embedding intact.
+///
+/// After degradation, the embedding deliberately diverges from the summary
+/// text — the embedding preserves the original semantic content so that
+/// searches still find the memory by its original meaning (e.g. "cat" or
+/// "Kyoto"). Only the displayed text becomes vague. Re-generating the
+/// embedding from the vague text would create a universal matcher that
+/// harms search quality.
 #[allow(dead_code)]
-pub async fn update_memory_after_degradation(
+pub async fn degrade_memory_summary_only(
     pool: &SqlitePool,
     id: i64,
     summary: &str,
-    embedding: &[u8],
 ) -> Result<(), AppError> {
     sqlx::query(
-        "UPDATE memory SET summary = ?, resolution = 1, embedding = ? WHERE id = ?",
+        "UPDATE memory SET summary = ?, resolution = 1 WHERE id = ?",
     )
     .bind(summary)
-    .bind(embedding)
     .bind(id)
     .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// Reactivate a memory by updating its summary, importance, resolution,
+/// embedding, and created_turn. Used when a consolidation detects that
+/// a new summary duplicates an existing memory — the existing memory is
+/// updated with fresh content rather than creating a duplicate.
+#[allow(dead_code)]
+pub async fn reactivate_memory<'e, E>(
+    executor: E,
+    id: i64,
+    summary: &str,
+    importance: f64,
+    embedding: &[u8],
+    created_turn: i64,
+) -> Result<(), AppError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+{
+    sqlx::query(
+        "UPDATE memory SET summary = ?, importance = ?, resolution = 0, embedding = ?, created_turn = ? WHERE id = ?",
+    )
+    .bind(summary)
+    .bind(importance)
+    .bind(embedding)
+    .bind(created_turn)
+    .bind(id)
+    .execute(executor)
     .await?;
     Ok(())
 }
@@ -337,6 +372,7 @@ pub async fn load_memories_since_cursor(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::client::encode_embedding;
 
     #[sqlx::test(migrations = "./migrations")]
     async fn test_insert_and_count(pool: SqlitePool) {
@@ -523,5 +559,59 @@ mod tests {
         let profile = get_latest_profile(&pool).await.unwrap().unwrap();
         assert_eq!(profile.version, 2);
         assert_eq!(profile.update_cursor, 20);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_degrade_memory_summary_only_preserves_embedding(pool: SqlitePool) {
+        let original_embedding = encode_embedding(&[1.0f32, 0.0, 0.0, 0.5]);
+        sqlx::query(
+            "INSERT INTO memory (summary, importance, resolution, embedding, created_turn) \
+             VALUES (?, ?, 0, ?, ?)",
+        )
+        .bind("original summary")
+        .bind(0.5)
+        .bind(&original_embedding)
+        .bind(1i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        degrade_memory_summary_only(&pool, 1, "vague memory").await.unwrap();
+
+        let mems = load_all_memories(&pool).await.unwrap();
+        assert_eq!(mems.len(), 1);
+        assert_eq!(mems[0].summary, "vague memory");
+        assert_eq!(mems[0].resolution, 1);
+        // Embedding must be preserved exactly (not re-generated from vague text).
+        assert_eq!(mems[0].embedding, original_embedding);
+    }
+
+    #[sqlx::test(migrations = "./migrations")]
+    async fn test_reactivate_memory(pool: SqlitePool) {
+        let old_embedding = encode_embedding(&[0.1f32, 0.2, 0.3, 0.4]);
+        let new_embedding = encode_embedding(&[0.9f32, 0.8, 0.7, 0.6]);
+        sqlx::query(
+            "INSERT INTO memory (summary, importance, resolution, embedding, created_turn) \
+             VALUES (?, ?, 1, ?, ?)",
+        )
+        .bind("old vague memory")
+        .bind(0.15)
+        .bind(&old_embedding)
+        .bind(5i64)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+        reactivate_memory(&pool, 1, "fresh summary", 0.5, &new_embedding, 20)
+            .await
+            .unwrap();
+
+        let mems = load_all_memories(&pool).await.unwrap();
+        assert_eq!(mems.len(), 1);
+        assert_eq!(mems[0].summary, "fresh summary");
+        assert!((mems[0].importance - 0.5).abs() < 1e-6);
+        assert_eq!(mems[0].resolution, 0);
+        assert_eq!(mems[0].embedding, new_embedding);
+        assert_eq!(mems[0].created_turn, 20);
     }
 }

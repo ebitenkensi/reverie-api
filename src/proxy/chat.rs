@@ -93,8 +93,18 @@ async fn try_injection(
         return Ok(None);
     }
 
-    // 6. Amplify importance for each hit.
+    // 6. Amplify importance for each hit, skipping degraded memories
+    //    (resolution == 1). Degraded memories have vague text that matches
+    //    broadly; amplifying them would create a zombie positive-feedback
+    //    loop (vague → broad match → amplify → life extension → repeat).
     for (id, _) in &hits {
+        let memory = memories.iter().find(|m| m.id == *id);
+        if let Some(m) = memory
+            && m.resolution == 1
+        {
+            tracing::debug!(memory_id = *id, "skipping amplification for degraded memory");
+            continue;
+        }
         if let Err(e) =
             store::amplify_importance(&state.db, *id, state.config.memory.amplification).await
         {
@@ -112,38 +122,46 @@ async fn try_injection(
         .map(|m| m.summary.clone())
         .collect();
 
-    // 9. Determine model for meta generation.
-    let meta_model = if !state.config.meta.model.is_empty() {
-        state.config.meta.model.clone()
-    } else if let Some(model) = request_model {
-        model.to_string()
+    // 9. Generate meta prompt via LLM or template.
+    let meta_prompt = if state.config.meta.synthesis == "template" {
+        // Template mode: no LLM call, construct directly from structured data.
+        llm::prompts::build_template_meta_prompt(
+            profile.as_ref().map(|p| p.body.as_str()),
+            &memory_summaries,
+            user_input,
+        )
     } else {
-        return Err(AppError::MetaGeneration(
-            "no model configured or provided for meta-generation".into(),
-        ));
+        // LLM mode (default): synthesize via chat completion.
+        let meta_model = if !state.config.meta.model.is_empty() {
+            state.config.meta.model.clone()
+        } else if let Some(model) = request_model {
+            model.to_string()
+        } else {
+            return Err(AppError::MetaGeneration(
+                "no model configured or provided for meta-generation".into(),
+            ));
+        };
+
+        let system_prompt = llm::prompts::META_SYSTEM_PROMPT;
+        let user_prompt = llm::prompts::build_meta_user_prompt(
+            profile.as_ref().map(|p| p.body.as_str()),
+            &memory_summaries,
+            user_input,
+        );
+
+        llm::client::generate_meta(
+            &state.http_client,
+            &state.upstream_url,
+            &meta_model,
+            state.config.meta.temperature,
+            state.config.meta.max_tokens,
+            &state.config.upstream.api_key,
+            state.config.meta.disable_thinking,
+            system_prompt,
+            &user_prompt,
+        )
+        .await?
     };
-
-    // 10. Build prompts.
-    let system_prompt = llm::prompts::META_SYSTEM_PROMPT;
-    let user_prompt = llm::prompts::build_meta_user_prompt(
-        profile.as_ref().map(|p| p.body.as_str()),
-        &memory_summaries,
-        user_input,
-    );
-
-    // 11. Generate meta prompt.
-    let meta_prompt = llm::client::generate_meta(
-        &state.http_client,
-        &state.upstream_url,
-        &meta_model,
-        state.config.meta.temperature,
-        state.config.meta.max_tokens,
-        &state.config.upstream.api_key,
-        state.config.meta.disable_thinking,
-        system_prompt,
-        &user_prompt,
-    )
-    .await?;
 
     Ok(Some(meta_prompt))
 }

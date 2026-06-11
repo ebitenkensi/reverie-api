@@ -77,6 +77,29 @@ pub fn top_k(
     top_k_with_threshold(query, memories, k, 0.0)
 }
 
+/// Find the best-matching existing memory for a new embedding.
+///
+/// Returns `(memory_id, similarity)` of the best match if its similarity
+/// equals or exceeds `threshold`; otherwise `None`.
+#[must_use]
+pub fn find_merge_candidate(
+    new_embedding: &[f32],
+    existing: &[(i64, Vec<f32>)],
+    threshold: f64,
+) -> Option<(i64, f32)> {
+    existing
+        .iter()
+        .map(|(id, embedding)| {
+            let sim = cosine_similarity(new_embedding, embedding);
+            (*id, sim)
+        })
+        .filter(|(_, sim)| (*sim as f64) >= threshold)
+        .max_by(|a, b| {
+            a.1.partial_cmp(&b.1)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -234,5 +257,59 @@ mod tests {
         // threshold 0.5 → nothing passes
         let result = top_k_with_threshold(&query, &memories, 10, 0.5);
         assert!(result.is_empty());
+    }
+
+    // -----------------------------------------------------------------------
+    // find_merge_candidate tests
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_find_merge_candidate_no_match() {
+        let new = vec![1.0, 0.0, 0.0];
+        let existing = vec![
+            (1, vec![0.0, 1.0, 0.0]), // sim = 0.0
+            (2, vec![0.0, 0.0, 1.0]), // sim = 0.0
+        ];
+        let result = find_merge_candidate(&new, &existing, 0.85);
+        assert!(result.is_none());
+    }
+
+    #[test]
+    fn test_find_merge_candidate_exact_match() {
+        let new = vec![1.0, 0.0, 0.0];
+        let existing = vec![
+            (1, vec![1.0, 0.0, 0.0]), // sim = 1.0
+        ];
+        let result = find_merge_candidate(&new, &existing, 0.85);
+        assert_eq!(result, Some((1, 1.0)));
+    }
+
+    #[test]
+    fn test_find_merge_candidate_partial_match() {
+        let new = vec![1.0, 0.0, 0.0];
+        let existing = vec![
+            (1, vec![0.0, 1.0, 0.0]),   // sim = 0.0
+            (2, vec![0.9, 0.1, 0.0]),   // sim ≈ 0.995
+        ];
+        let result = find_merge_candidate(&new, &existing, 0.85);
+        assert_eq!(result.map(|r| r.0), Some(2));
+        let sim = result.unwrap().1;
+        assert!(sim >= 0.85);
+    }
+
+    #[test]
+    fn test_find_merge_candidate_threshold_boundary() {
+        let new = vec![1.0, 0.0, 0.0];
+        let existing = vec![
+            (1, vec![0.85, 0.526, 0.0]), // sim = 0.85
+        ];
+        // threshold = 0.85 → passes (>=)
+        let result = find_merge_candidate(&new, &existing, 0.85);
+        assert!(result.is_some());
+        assert_eq!(result.unwrap().0, 1);
+
+        // threshold = 0.851 → fails
+        let result = find_merge_candidate(&new, &existing, 0.851);
+        assert!(result.is_none());
     }
 }

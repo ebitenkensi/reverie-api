@@ -144,9 +144,11 @@ pub fn select_degradation_candidates(
 /// Degrade memories that meet the criteria.
 ///
 /// For each memory that should be degraded:
-/// - Call LLM to rewrite the summary
-/// - If successful, regenerate embedding and update the memory
-/// - If embedding fails, skip (next maintenance will retry)
+/// - Call LLM to rewrite the summary (vague / obfuscated text)
+/// - If successful, update summary and set resolution=1, preserving the
+///   original embedding (so searches still find the memory by its original
+///   meaning)
+/// - If LLM produces empty output, skip (next maintenance will retry)
 async fn degrade_memories(
     state: &AppState,
     _current_turn: i64,
@@ -205,31 +207,19 @@ async fn degrade_memories(
             continue;
         }
 
-        // Regenerate embedding.
-        let embedding = match llm::client::generate_embedding(
-            &state.http_client,
-            &state.embedding_url,
-            &config.embedding.model,
-            &config.embedding.api_key,
-            &degraded_summary,
-        )
-        .await
-        {
-            Ok(vec) => llm::client::encode_embedding(&vec),
-            Err(e) => {
-                tracing::warn!(
-                    "failed to regenerate embedding for memory {}: {e}",
-                    memory.id
-                );
-                continue;
-            }
-        };
-
-        store::update_memory_after_degradation(
+        // Update summary only — preserve the original embedding.
+        //
+        // DESIGN: Degraded memories retain their original embedding so that
+        // semantic search still finds them by their original meaning (e.g.
+        // "cat" or "Kyoto"). Only the displayed text becomes vague. Re-
+        // generating the embedding from the vague text would create a
+        // universal matcher that harms search quality (E2E observation:
+        // degraded #1 matched everything at 0.4–0.6 cosine similarity,
+        // later amplified from 0.28 to 0.452 via the zombie feedback loop).
+        store::degrade_memory_summary_only(
             &state.db,
             memory.id,
             &degraded_summary,
-            &embedding,
         )
         .await?;
         degraded += 1;

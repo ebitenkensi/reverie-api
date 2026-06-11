@@ -105,11 +105,139 @@ pub async fn update_profile(
         response
     };
 
-    // 7. Insert new profile version within a transaction.
+    // 7. Validate the update — guard against corrupted LLM output.
+    if let Err(reason) = validate_profile_update(current_body, &new_body) {
+        tracing::warn!("profile update rejected: {reason}, keeping existing profile");
+        return Ok(());
+    }
+
+    // 8. Insert new profile version within a transaction.
     let mut tx = pool.begin().await.map_err(AppError::Database)?;
     store::insert_profile(&mut *tx, &new_body, max_cursor).await?;
     tx.commit().await.map_err(AppError::Database)?;
 
     tracing::info!(elapsed = ?start.elapsed(), "user profile updated to new version");
     Ok(())
+}
+
+/// Validate a profile update before committing it.
+///
+/// Checks:
+/// 1. New body must not be empty (callers already handle this, but double-check).
+/// 2. No Unicode replacement character (U+FFFD).
+/// 3. No C0 control characters except common whitespace (\\t, \\n, \\r).
+/// 4. No C1 control characters (0x80–0x9F).
+/// 5. If old body is non-empty and longer than 50 chars, new body must be at
+///    least 20% of old body length (catches extreme shrinkage from corruption).
+///
+/// Returns `Ok(())` if the update is safe, or `Err(reason)` if it should be rejected.
+fn validate_profile_update(old_body: &str, new_body: &str) -> Result<(), &'static str> {
+    // 1. Must not be empty.
+    if new_body.is_empty() {
+        return Err("new body is empty");
+    }
+
+    // 2. Must not contain the Unicode replacement character.
+    if new_body.contains('\u{FFFD}') {
+        return Err("new body contains Unicode replacement character");
+    }
+
+    // 3. No C0 control characters except tab, newline, carriage return.
+    for ch in new_body.chars() {
+        let code = ch as u32;
+        if code < 0x20 && !matches!(ch, '\t' | '\n' | '\r') {
+            return Err("new body contains disallowed C0 control character");
+        }
+    }
+
+    // 4. No C1 control characters (0x80–0x9F).
+    for ch in new_body.chars() {
+        let code = ch as u32;
+        if (0x80..=0x9F).contains(&code) {
+            return Err("new body contains C1 control character");
+        }
+    }
+
+    // 5. Extreme shrinkage guard (only when old body is long enough).
+    if old_body.len() > 50 && new_body.len() * 5 < old_body.len() {
+        return Err("new body is too short relative to old body (extreme shrinkage)");
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_empty_new_body() {
+        assert_eq!(
+            validate_profile_update("old body is here", ""),
+            Err("new body is empty")
+        );
+    }
+
+    #[test]
+    fn test_validate_replacement_char() {
+        let bad = "some text \u{FFFD} more text";
+        assert_eq!(
+            validate_profile_update("old body is here", bad),
+            Err("new body contains Unicode replacement character")
+        );
+    }
+
+    #[test]
+    fn test_validate_control_chars() {
+        // 0x01 is a disallowed C0 control character.
+        let bad = "bad\x01text";
+        assert_eq!(
+            validate_profile_update("old body is here", bad),
+            Err("new body contains disallowed C0 control character")
+        );
+
+        // Tab, newline, carriage return are allowed.
+        assert!(validate_profile_update("old body is here", "hello\tworld\nline2\r\n").is_ok());
+    }
+
+    #[test]
+    fn test_validate_c1_control_chars() {
+        // 0x80 is a C1 control character.
+        let bad = "bad\u{80}text";
+        assert_eq!(
+            validate_profile_update("old body is here", bad),
+            Err("new body contains C1 control character")
+        );
+    }
+
+    #[test]
+    fn test_validate_extreme_shrinkage() {
+        let old = "A".repeat(200);
+        let new = "B".repeat(10);
+        assert_eq!(
+            validate_profile_update(&old, &new),
+            Err("new body is too short relative to old body (extreme shrinkage)")
+        );
+    }
+
+    #[test]
+    fn test_validate_marginal_shrinkage() {
+        let old = "A".repeat(200);
+        let new = "B".repeat(50); // 25% ≥ 20% → accepted
+        assert!(validate_profile_update(&old, &new).is_ok());
+    }
+
+    #[test]
+    fn test_validate_short_old_body() {
+        let old = "A".repeat(30); // ≤ 50 chars → threshold bypassed
+        // Even a very short new body is accepted because old body is short.
+        assert!(validate_profile_update(&old, &"B".repeat(2)).is_ok());
+    }
+
+    #[test]
+    fn test_validate_normal_update() {
+        let old = "A".repeat(100);
+        let new = "B".repeat(80);
+        assert!(validate_profile_update(&old, &new).is_ok());
+    }
 }
