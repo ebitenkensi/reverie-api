@@ -26,7 +26,7 @@ pub enum AppError {
     #[error("configuration error: {0}")]
     Config(String),
 
-    /// SQLite / sqlx database errors.
+    /// PostgreSQL / sqlx database errors.
     #[error("database error: {0}")]
     Database(#[from] sqlx::Error),
 

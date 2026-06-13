@@ -15,9 +15,7 @@ mod upstream;
 
 use anyhow::Context;
 use axum::Router;
-use sqlx::sqlite::SqliteConnectOptions;
-use sqlx::SqlitePool;
-use std::str::FromStr;
+use sqlx::PgPool;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
@@ -32,8 +30,8 @@ pub struct AppState {
     pub upstream_url: String,
     /// Normalised embedding base URL (e.g. `http://localhost:8080/v1`).
     pub embedding_url: String,
-    /// SQLite connection pool (WAL mode).
-    pub db: SqlitePool,
+    /// PostgreSQL connection pool.
+    pub db: PgPool,
     /// Atomic flag to prevent concurrent maintenance runs.
     pub maintenance_running: AtomicBool,
 }
@@ -94,20 +92,10 @@ async fn main() -> anyhow::Result<()> {
         );
     }
 
-    // Open SQLite pool and apply migrations. `create_if_missing` lets the
-    // first run bootstrap a fresh database file instead of failing with
-    // "unable to open database file" (SQLITE code 14).
-    let connect_options = SqliteConnectOptions::from_str(&config.server.db_path)
-        .context("invalid database path")?
-        .create_if_missing(true);
-    let db = SqlitePool::connect_with(connect_options)
+    // Open PostgreSQL pool and apply migrations.
+    let db = PgPool::connect(&config.server.database_url)
         .await
         .context("failed to connect to database")?;
-
-    sqlx::query("PRAGMA journal_mode=WAL")
-        .execute(&db)
-        .await
-        .context("failed to set WAL mode")?;
 
     sqlx::migrate!("./migrations")
         .run(&db)

@@ -8,8 +8,8 @@
 # Address and port to listen on.
 listen = "127.0.0.1:8087"
 
-# Path to the SQLite database file.
-db_path = "./reverie.db"
+# PostgreSQL connection URL.
+database_url = "postgres://reverie:reverie@localhost:5432/reverie"
 
 [upstream]
 # Base URL of the upstream OpenAI-compatible chat-completion API.

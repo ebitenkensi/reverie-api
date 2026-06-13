@@ -16,7 +16,6 @@ use crate::error::AppError;
 use crate::inject;
 use crate::llm;
 use crate::maintenance;
-use crate::memory::search;
 use crate::memory::store;
 use crate::AppState;
 
@@ -32,16 +31,31 @@ fn find_user_input(messages: &[Value]) -> Option<String> {
 }
 
 /// Extract the assistant content string from a non-streaming response.
-/// Returns `None` when the content is empty or whitespace-only.
+///
+/// Prefers `content` when it is non-empty and non-whitespace.
+/// Falls back to `reasoning_content` for models (e.g. Gemma) that emit
+/// their response under the `reasoning_content` key when `content` is
+/// empty or absent.
 fn extract_assistant_content(response: &Value) -> Option<String> {
-    response
+    let message = response
         .get("choices")
         .and_then(|c| c.get(0))
-        .and_then(|c| c.get("message"))
+        .and_then(|c| c.get("message"));
+
+    // Try content first; if empty/whitespace, fall back to reasoning_content.
+    let content = message
         .and_then(|m| m.get("content"))
         .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty())
-        .map(|s| s.to_string())
+        .filter(|s| !s.trim().is_empty());
+
+    let text = content.or_else(|| {
+        message
+            .and_then(|m| m.get("reasoning_content"))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+    });
+
+    text.map(|s| s.to_string())
 }
 
 /// Attempt the full injection pipeline.
@@ -65,67 +79,49 @@ async fn try_injection(
     )
     .await?;
 
-    // 2. Load all memories.
-    let memories = store::load_all_memories(&state.db).await?;
+    // 2. Search memories by similarity using pgvector.
+    let query_pgvec = pgvector::Vector::from(query_embedding);
+    let hits = store::search_memories(
+        &state.db,
+        &query_pgvec,
+        state.config.memory.similarity_threshold,
+        state.config.memory.top_k as usize,
+    )
+    .await?;
 
     // 3. If no memories, skip injection entirely (FR-2.4).
-    if memories.is_empty() {
+    if hits.is_empty() {
         tracing::debug!("no memories found, skipping injection");
         return Ok(None);
     }
 
-    // 4. Decode embeddings and run top-K.
-    let memory_refs: Vec<(i64, Vec<f32>)> = memories
-        .iter()
-        .map(|m| (m.id, llm::client::decode_embedding(&m.embedding)))
-        .collect();
-    let hits = search::top_k_with_threshold(
-        &query_embedding,
-        &memory_refs,
-        state.config.memory.top_k as usize,
-        state.config.memory.similarity_threshold,
-    );
-
-    for (id, sim) in &hits {
-        tracing::debug!(memory_id = *id, similarity = *sim, "injection candidate");
+    for hit in &hits {
+        tracing::debug!(memory_id = hit.id, similarity = hit.similarity, "injection candidate");
     }
 
-    // 5. If no hits with positive similarity, skip injection.
-    if hits.is_empty() || hits.iter().all(|(_, sim)| *sim <= 0.0) {
-        tracing::debug!("no relevant memories found, skipping injection");
-        return Ok(None);
-    }
-
-    // 6. Amplify importance for each hit, skipping degraded memories
+    // 4. Amplify importance for each hit, skipping degraded memories
     //    (resolution == 1). Degraded memories have vague text that matches
     //    broadly; amplifying them would create a zombie positive-feedback
     //    loop (vague → broad match → amplify → life extension → repeat).
-    for (id, _) in &hits {
-        let memory = memories.iter().find(|m| m.id == *id);
-        if let Some(m) = memory
-            && m.resolution == 1
-        {
-            tracing::debug!(memory_id = *id, "skipping amplification for degraded memory");
+    for hit in &hits {
+        if hit.resolution == 1 {
+            tracing::debug!(memory_id = hit.id, "skipping amplification for degraded memory");
             continue;
         }
         if let Err(e) =
-            store::amplify_importance(&state.db, *id, state.config.memory.amplification).await
+            store::amplify_importance(&state.db, hit.id, state.config.memory.amplification).await
         {
-            tracing::warn!("failed to amplify importance for memory {id}: {e}");
+            tracing::warn!("failed to amplify importance for memory {}: {e}", hit.id);
         }
     }
 
-    // 7. Load user profile.
+    // 5. Build memory summaries (sorted by similarity desc, from hits).
+    let memory_summaries: Vec<String> = hits.iter().map(|h| h.summary.clone()).collect();
+
+    // 6. Load user profile.
     let profile = store::get_latest_profile(&state.db).await?;
 
-    // 8. Build memory summaries (sorted by similarity desc, from hits).
-    let memory_summaries: Vec<String> = hits
-        .iter()
-        .filter_map(|(id, _)| memories.iter().find(|m| m.id == *id))
-        .map(|m| m.summary.clone())
-        .collect();
-
-    // 9. Generate meta prompt via LLM or template.
+    // 7. Generate meta prompt via LLM or template.
     let meta_prompt = if state.config.meta.synthesis == "template" {
         // Template mode: no LLM call, construct directly from structured data.
         Some(llm::prompts::build_template_meta_prompt(
@@ -503,6 +499,97 @@ mod tests {
     #[test]
     fn extract_assistant_content_missing_choices() {
         let response = json!({});
+        assert_eq!(extract_assistant_content(&response), None);
+    }
+
+    #[test]
+    fn extract_assistant_content_reasoning_fallback() {
+        // content is empty, reasoning_content has the actual response
+        let response = json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "reasoning_content": "Let me think about this..."
+                    }
+                }
+            ]
+        });
+        assert_eq!(
+            extract_assistant_content(&response),
+            Some("Let me think about this...".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_assistant_content_content_preferred_over_reasoning() {
+        // Both present, content takes priority
+        let response = json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": "The answer is 42.",
+                        "reasoning_content": "Let me think..."
+                    }
+                }
+            ]
+        });
+        assert_eq!(
+            extract_assistant_content(&response),
+            Some("The answer is 42.".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_assistant_content_reasoning_only_no_content_field() {
+        // No content field at all, only reasoning_content
+        let response = json!({
+            "choices": [
+                {
+                    "message": {
+                        "reasoning_content": "Hmm, interesting question..."
+                    }
+                }
+            ]
+        });
+        assert_eq!(
+            extract_assistant_content(&response),
+            Some("Hmm, interesting question...".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_assistant_content_reasoning_whitespace_fallback() {
+        // content is whitespace-only, reasoning_content should be used
+        let response = json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": "   \n  \t  ",
+                        "reasoning_content": "whitespace fallback"
+                    }
+                }
+            ]
+        });
+        assert_eq!(
+            extract_assistant_content(&response),
+            Some("whitespace fallback".to_string())
+        );
+    }
+
+    #[test]
+    fn extract_assistant_content_neither_content_nor_reasoning() {
+        // Both fields present but empty
+        let response = json!({
+            "choices": [
+                {
+                    "message": {
+                        "content": "",
+                        "reasoning_content": ""
+                    }
+                }
+            ]
+        });
         assert_eq!(extract_assistant_content(&response), None);
     }
 }

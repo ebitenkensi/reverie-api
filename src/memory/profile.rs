@@ -2,7 +2,7 @@
 //!
 //! See REQUIREMENTS.md §7.8 and FR-4.5.
 
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 use std::time::Instant;
 
 use crate::config::Config;
@@ -18,7 +18,7 @@ use crate::memory::store;
 /// 4. Truncate if exceeds max_chars
 /// 5. Insert new profile version with updated cursor
 pub async fn update_profile(
-    pool: &SqlitePool,
+    pool: &PgPool,
     http_client: &reqwest::Client,
     chat_base_url: &str,
     config: &Config,

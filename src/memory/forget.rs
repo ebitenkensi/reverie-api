@@ -52,7 +52,7 @@ mod tests {
     fn make_memory(
         id: i64,
         importance: f64,
-        resolution: i64,
+        resolution: i32,
         created_turn: i64,
     ) -> MemoryRow {
         MemoryRow {
@@ -60,7 +60,7 @@ mod tests {
             summary: String::new(),
             importance,
             resolution,
-            embedding: vec![],
+            embedding: pgvector::Vector::from(vec![0.0f32; 4096]),
             created_turn,
         }
     }

@@ -1,0 +1,10 @@
+target/
+.git/
+*.db
+*.db-shm
+*.db-wal
+*.md
+!README.md
+scripts/
+.claude/
+.opencode/

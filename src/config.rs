@@ -78,21 +78,21 @@ impl<'de> Deserialize<'de> for SecretString {
 // Sub-config types
 // ---------------------------------------------------------------------------
 
-/// Server listening address and database path.
+/// Server listening address and database connection URL.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
     /// Bind address, e.g. `127.0.0.1:8087`.
     pub listen: String,
-    /// Path to the SQLite database file.
-    pub db_path: String,
+    /// PostgreSQL connection URL.
+    pub database_url: String,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
             listen: "127.0.0.1:8087".into(),
-            db_path: "./reverie.db".into(),
+            database_url: "postgres://reverie:reverie@localhost:5432/reverie".into(),
         }
     }
 }
@@ -355,8 +355,8 @@ fn apply_env_overrides(config: &mut Config) {
     if let Ok(val) = std::env::var("REVERIE_SERVER_LISTEN") {
         config.server.listen = val;
     }
-    if let Ok(val) = std::env::var("REVERIE_SERVER_DB_PATH") {
-        config.server.db_path = val;
+    if let Ok(val) = std::env::var("REVERIE_SERVER_DATABASE_URL") {
+        config.server.database_url = val;
     }
 
     // -- Upstream --

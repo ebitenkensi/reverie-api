@@ -127,7 +127,7 @@ async fn relay_sse_task(
     }
 
     let result = if state.got_done {
-        Some(state.accumulated)
+        Some(state.result())
     } else {
         tracing::warn!("SSE stream ended without [DONE]");
         None
@@ -151,11 +151,18 @@ fn send_result(
 // SSE line accumulator — handles partial UTF-8 across chunks
 // ---------------------------------------------------------------------------
 
-/// Accumulates `delta.content` from SSE `data:` lines, correctly handling
-/// byte chunks that may split UTF-8 sequences or `data:` lines.
+/// Accumulates `delta.content` / `delta.reasoning_content` from SSE
+/// `data:` lines, correctly handling byte chunks that may split UTF-8
+/// sequences or `data:` lines.
+///
+/// For reasoning models (e.g. Gemma) that stream text under
+/// `reasoning_content` before any `content`, the accumulator keeps both
+/// buffers separate and returns whichever is meaningful via [`result()`].
 struct SseAccumulator {
-    /// Accumulated assistant content.
-    accumulated: String,
+    /// Reasoning content accumulated before any real `content` appeared.
+    reasoning_buf: String,
+    /// Real content accumulated from `delta.content`.
+    content_buf: String,
     /// Byte buffer for lines that span multiple chunks.
     byte_buf: Vec<u8>,
     /// Whether `data: [DONE]` was received.
@@ -165,9 +172,20 @@ struct SseAccumulator {
 impl SseAccumulator {
     fn new() -> Self {
         Self {
-            accumulated: String::new(),
+            reasoning_buf: String::new(),
+            content_buf: String::new(),
             byte_buf: Vec::new(),
             got_done: false,
+        }
+    }
+
+    /// Return the accumulated result: real content if any, otherwise
+    /// reasoning content.
+    fn result(&self) -> String {
+        if self.content_buf.trim().is_empty() {
+            self.reasoning_buf.clone()
+        } else {
+            self.content_buf.clone()
         }
     }
 
@@ -202,20 +220,37 @@ impl SseAccumulator {
         }
     }
 
-    /// Parse a single `data: ...` line and extract `choices[0].delta.content`.
+    /// Parse a single `data: ...` line and extract `choices[0].delta.content`
+    /// and `choices[0].delta.reasoning_content`.
+    ///
+    /// - Non-empty `content` is always accumulated and takes priority.
+    /// - `reasoning_content` is only accumulated when no `content` has been
+    ///   seen yet in this stream (i.e. `content_buf` is still empty).
     fn extract_delta(&mut self, data: &str) {
         let value: serde_json::Result<serde_json::Value> = serde_json::from_str(data);
         let Ok(value) = value else { return };
 
-        let content = value
+        let delta = value
             .get("choices")
             .and_then(|c| c.get(0))
-            .and_then(|c| c.get("delta"))
+            .and_then(|c| c.get("delta"));
+
+        let content = delta
             .and_then(|d| d.get("content"))
             .and_then(|v| v.as_str());
 
-        if let Some(text) = content {
-            self.accumulated.push_str(text);
+        let reasoning = delta
+            .and_then(|d| d.get("reasoning_content"))
+            .and_then(|v| v.as_str());
+
+        // Always accumulate non-empty content.
+        if let Some(text) = content && !text.is_empty() {
+            self.content_buf.push_str(text);
+        }
+
+        // Only accumulate reasoning_content when no real content has appeared.
+        if let Some(text) = reasoning && !text.is_empty() && self.content_buf.is_empty() {
+            self.reasoning_buf.push_str(text);
         }
     }
 }
@@ -228,13 +263,17 @@ mod tests {
         format!(r#"data: {{"choices":[{{"delta":{{"content":"{text}"}}}}]}}"#)
     }
 
+    fn reasoning_delta_line(text: &str) -> String {
+        format!(r#"data: {{"choices":[{{"delta":{{"reasoning_content":"{text}"}}}}]}}"#)
+    }
+
     #[test]
     fn test_accumulator_lf_terminated_done() {
         let mut acc = SseAccumulator::new();
         let stream = format!("{}\n\n{}\n\ndata: [DONE]\n\n", delta_line("こん"), delta_line("にちは"));
         acc.feed(stream.as_bytes());
         assert!(acc.got_done);
-        assert_eq!(acc.accumulated, "こんにちは");
+        assert_eq!(acc.result(), "こんにちは");
     }
 
     #[test]
@@ -243,7 +282,7 @@ mod tests {
         let stream = format!("{}\r\n\r\ndata: [DONE]\r\n\r\n", delta_line("hi"));
         acc.feed(stream.as_bytes());
         assert!(acc.got_done);
-        assert_eq!(acc.accumulated, "hi");
+        assert_eq!(acc.result(), "hi");
     }
 
     #[test]
@@ -251,7 +290,7 @@ mod tests {
         let mut acc = SseAccumulator::new();
         acc.feed(format!("{}\n\n", delta_line("partial")).as_bytes());
         assert!(!acc.got_done);
-        assert_eq!(acc.accumulated, "partial");
+        assert_eq!(acc.result(), "partial");
     }
 
     #[test]
@@ -264,6 +303,63 @@ mod tests {
         acc.feed(&bytes[..mid]);
         acc.feed(&bytes[mid..]);
         assert!(acc.got_done);
-        assert_eq!(acc.accumulated, "猫");
+        assert_eq!(acc.result(), "猫");
+    }
+
+    #[test]
+    fn test_accumulator_reasoning_content_only() {
+        let mut acc = SseAccumulator::new();
+        // Stream with only reasoning_content deltas (no content).
+        let stream = format!(
+            "{}\n\n{}\n\ndata: [DONE]\n\n",
+            reasoning_delta_line("思考中"),
+            reasoning_delta_line("完了"),
+        );
+        acc.feed(stream.as_bytes());
+        assert!(acc.got_done);
+        assert_eq!(acc.result(), "思考中完了");
+    }
+
+    #[test]
+    fn test_accumulator_content_preferred_over_reasoning() {
+        let mut acc = SseAccumulator::new();
+        // reasoning_content deltas first, then content deltas.
+        // Once content appears, reasoning_content is discarded.
+        let stream = format!(
+            "{}\n\n{}\n\n{}\n\ndata: [DONE]\n\n",
+            reasoning_delta_line("思考"),
+            delta_line("回答"),
+            delta_line("追加"),
+        );
+        acc.feed(stream.as_bytes());
+        assert!(acc.got_done);
+        // result() should return content_buf only (reasoning discarded).
+        assert_eq!(acc.result(), "回答追加");
+    }
+
+    #[test]
+    fn test_accumulator_mixed_reasoning_then_content() {
+        let mut acc = SseAccumulator::new();
+        // Some reasoning, then content starts — reasoning should be replaced.
+        let stream = format!(
+            "{}\n\n{}\n\n{}\n\n{}\n\ndata: [DONE]\n\n",
+            reasoning_delta_line("step1"),
+            reasoning_delta_line("step2"),
+            delta_line("final"),
+            delta_line(" answer"),
+        );
+        acc.feed(stream.as_bytes());
+        assert!(acc.got_done);
+        assert_eq!(acc.result(), "final answer");
+    }
+
+    #[test]
+    fn test_accumulator_empty_content_with_reasoning() {
+        let mut acc = SseAccumulator::new();
+        // content="" and reasoning_content has text — reasoning is kept.
+        let stream = "data: {\"choices\":[{\"delta\":{\"content\":\"\",\"reasoning_content\":\"reasoned\"}}]}\n\ndata: [DONE]\n\n";
+        acc.feed(stream.as_bytes());
+        assert!(acc.got_done);
+        assert_eq!(acc.result(), "reasoned");
     }
 }

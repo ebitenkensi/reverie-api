@@ -1,9 +1,9 @@
 //! Database CRUD operations for message, turn_counter, and user_profile.
 //!
-//! All functions are async and take a `SqlitePool` reference.
+//! All functions are async and take a `PgPool` reference.
 //! Errors are converted to [`crate::error::AppError::Database`].
 
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 
 use crate::error::AppError;
 
@@ -21,18 +21,27 @@ pub struct ProfileRow {
 }
 
 /// A row from the `memory` table.
-///
-/// `embedding` is stored as a BLOB of little-endian `f32` values and must
-/// be decoded by the caller.
 #[allow(dead_code)]
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct MemoryRow {
     pub id: i64,
     pub summary: String,
     pub importance: f64,
-    pub resolution: i64,
-    pub embedding: Vec<u8>,
+    pub resolution: i32,
+    pub embedding: pgvector::Vector,
     pub created_turn: i64,
+}
+
+/// A row from the `memory` table with similarity score.
+#[allow(dead_code)]
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct SimilarMemoryRow {
+    pub id: i64,
+    pub summary: String,
+    pub importance: f64,
+    pub resolution: i32,
+    pub created_turn: i64,
+    pub similarity: f64,
 }
 
 /// A row from the `message` table (un-consolidated messages).
@@ -43,7 +52,7 @@ pub struct MessageRow {
     pub role: String,
     pub content: String,
     pub token_est: i64,
-    pub consolidated: i64,
+    pub consolidated: bool,
     pub created_at: String,
 }
 
@@ -65,13 +74,13 @@ pub fn estimate_tokens(content: &str) -> i64 {
 
 /// Insert a message (user or assistant) with an estimated token count.
 pub async fn insert_message(
-    pool: &SqlitePool,
+    pool: &PgPool,
     role: &str,
     content: &str,
 ) -> Result<(), AppError> {
     let token_est = estimate_tokens(content);
     sqlx::query(
-        "INSERT INTO message (role, content, token_est) VALUES (?, ?, ?)",
+        "INSERT INTO message (role, content, token_est) VALUES ($1, $2, $3)",
     )
     .bind(role)
     .bind(content)
@@ -81,10 +90,10 @@ pub async fn insert_message(
     Ok(())
 }
 
-/// Count un-consolidated messages (consolidated = 0).
-pub async fn count_unconsolidated(pool: &SqlitePool) -> Result<i64, AppError> {
+/// Count un-consolidated messages (consolidated = FALSE).
+pub async fn count_unconsolidated(pool: &PgPool) -> Result<i64, AppError> {
     let row: (i64,) = sqlx::query_as(
-        "SELECT COUNT(*) FROM message WHERE consolidated = 0",
+        "SELECT COUNT(*) FROM message WHERE NOT consolidated",
     )
     .fetch_one(pool)
     .await?;
@@ -98,7 +107,7 @@ pub async fn count_unconsolidated(pool: &SqlitePool) -> Result<i64, AppError> {
 /// Atomically increment the turn counter and return the new value.
 ///
 /// Uses `UPDATE … RETURNING` for atomicity.
-pub async fn increment_turn_counter(pool: &SqlitePool) -> Result<i64, AppError> {
+pub async fn increment_turn_counter(pool: &PgPool) -> Result<i64, AppError> {
     let row: (i64,) = sqlx::query_as(
         "UPDATE system_state SET turn_counter = turn_counter + 1 WHERE id = 1 RETURNING turn_counter",
     )
@@ -109,7 +118,7 @@ pub async fn increment_turn_counter(pool: &SqlitePool) -> Result<i64, AppError> 
 
 /// Get the current turn counter value (without incrementing).
 #[allow(dead_code)]
-pub async fn get_turn_counter(pool: &SqlitePool) -> Result<i64, AppError> {
+pub async fn get_turn_counter(pool: &PgPool) -> Result<i64, AppError> {
     let row: (i64,) = sqlx::query_as(
         "SELECT turn_counter FROM system_state WHERE id = 1",
     )
@@ -124,7 +133,7 @@ pub async fn get_turn_counter(pool: &SqlitePool) -> Result<i64, AppError> {
 
 /// Get the latest user_profile, returns `None` if no profile exists yet.
 #[allow(dead_code)]
-pub async fn get_latest_profile(pool: &SqlitePool) -> Result<Option<ProfileRow>, AppError> {
+pub async fn get_latest_profile(pool: &PgPool) -> Result<Option<ProfileRow>, AppError> {
     let row = sqlx::query_as::<_, ProfileRow>(
         "SELECT version, body, update_cursor FROM user_profile ORDER BY version DESC LIMIT 1",
     )
@@ -139,7 +148,7 @@ pub async fn get_latest_profile(pool: &SqlitePool) -> Result<Option<ProfileRow>,
 
 /// Load all memories ordered by id.
 #[allow(dead_code)]
-pub async fn load_all_memories(pool: &SqlitePool) -> Result<Vec<MemoryRow>, AppError> {
+pub async fn load_all_memories(pool: &PgPool) -> Result<Vec<MemoryRow>, AppError> {
     let rows = sqlx::query_as::<_, MemoryRow>(
         "SELECT id, summary, importance, resolution, embedding, created_turn \
          FROM memory ORDER BY id",
@@ -149,17 +158,66 @@ pub async fn load_all_memories(pool: &SqlitePool) -> Result<Vec<MemoryRow>, AppE
     Ok(rows)
 }
 
+/// Search memories by cosine similarity using pgvector.
+/// Returns memories with similarity >= threshold, ordered by similarity desc, limited to `limit`.
+pub async fn search_memories(
+    pool: &PgPool,
+    query_embedding: &pgvector::Vector,
+    threshold: f64,
+    limit: usize,
+) -> Result<Vec<SimilarMemoryRow>, AppError> {
+    sqlx::query_as::<_, SimilarMemoryRow>(
+        "SELECT id, summary, importance, resolution, created_turn, \
+         1 - (embedding <=> $1) AS similarity \
+         FROM memory \
+         WHERE 1 - (embedding <=> $1) >= $2 \
+         ORDER BY embedding <=> $1 \
+         LIMIT $3"
+    )
+    .bind(query_embedding)
+    .bind(threshold)
+    .bind(limit as i64)
+    .fetch_all(pool)
+    .await
+    .map_err(AppError::Database)
+}
+
+/// Find the best merge candidate for a new embedding using pgvector.
+/// Returns (id, similarity) if a candidate above threshold exists.
+pub async fn find_merge_candidate_db<'e, E>(
+    executor: E,
+    query_embedding: &pgvector::Vector,
+    threshold: f64,
+) -> Result<Option<(i64, f64)>, AppError>
+where
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
+{
+    let row: Option<(i64, f64)> = sqlx::query_as(
+        "SELECT id, 1 - (embedding <=> $1) AS similarity \
+         FROM memory \
+         WHERE 1 - (embedding <=> $1) >= $2 \
+         ORDER BY embedding <=> $1 \
+         LIMIT 1"
+    )
+    .bind(query_embedding)
+    .bind(threshold)
+    .fetch_optional(executor)
+    .await
+    .map_err(AppError::Database)?;
+    Ok(row)
+}
+
 /// Increase the importance of a memory, capping at `1.0`.
 ///
-/// SQLite's scalar `MIN()` clamps the value: `MIN(1.0, importance + delta)`.
+/// PostgreSQL's scalar `LEAST()` clamps the value: `LEAST(1.0, importance + delta)`.
 #[allow(dead_code)]
 pub async fn amplify_importance(
-    pool: &SqlitePool,
+    pool: &PgPool,
     id: i64,
     delta: f64,
 ) -> Result<(), AppError> {
     sqlx::query(
-        "UPDATE memory SET importance = MIN(1.0, importance + ?) WHERE id = ?",
+        "UPDATE memory SET importance = LEAST(1.0, importance + $1) WHERE id = $2",
     )
     .bind(delta)
     .bind(id)
@@ -171,11 +229,11 @@ pub async fn amplify_importance(
 /// Load all un-consolidated messages ordered by id.
 #[allow(dead_code)]
 pub async fn load_unconsolidated_messages(
-    pool: &SqlitePool,
+    pool: &PgPool,
 ) -> Result<Vec<MessageRow>, AppError> {
     let rows = sqlx::query_as::<_, MessageRow>(
         "SELECT id, role, content, token_est, consolidated, created_at \
-         FROM message WHERE consolidated = 0 ORDER BY id",
+         FROM message WHERE NOT consolidated ORDER BY id",
     )
     .fetch_all(pool)
     .await?;
@@ -193,14 +251,14 @@ pub async fn load_unconsolidated_messages(
 /// Returns the number of affected rows.
 #[allow(dead_code)]
 pub async fn decay_memory_importance(
-    pool: &SqlitePool,
+    pool: &PgPool,
     current_turn: i64,
     decay_after_turns: u32,
     decay_rate: f64,
 ) -> Result<u64, AppError> {
     let threshold = current_turn - decay_after_turns as i64;
     let result = sqlx::query(
-        "UPDATE memory SET importance = importance * ? WHERE created_turn < ?",
+        "UPDATE memory SET importance = importance * $1 WHERE created_turn < $2",
     )
     .bind(decay_rate)
     .bind(threshold)
@@ -211,8 +269,8 @@ pub async fn decay_memory_importance(
 
 /// Delete a memory by ID.
 #[allow(dead_code)]
-pub async fn delete_memory(pool: &SqlitePool, id: i64) -> Result<(), AppError> {
-    sqlx::query("DELETE FROM memory WHERE id = ?")
+pub async fn delete_memory(pool: &PgPool, id: i64) -> Result<(), AppError> {
+    sqlx::query("DELETE FROM memory WHERE id = $1")
         .bind(id)
         .execute(pool)
         .await?;
@@ -230,12 +288,12 @@ pub async fn delete_memory(pool: &SqlitePool, id: i64) -> Result<(), AppError> {
 /// harms search quality.
 #[allow(dead_code)]
 pub async fn degrade_memory_summary_only(
-    pool: &SqlitePool,
+    pool: &PgPool,
     id: i64,
     summary: &str,
 ) -> Result<(), AppError> {
     sqlx::query(
-        "UPDATE memory SET summary = ?, resolution = 1 WHERE id = ?",
+        "UPDATE memory SET summary = $1, resolution = 1 WHERE id = $2",
     )
     .bind(summary)
     .bind(id)
@@ -254,14 +312,14 @@ pub async fn reactivate_memory<'e, E>(
     id: i64,
     summary: &str,
     importance: f64,
-    embedding: &[u8],
+    embedding: &pgvector::Vector,
     created_turn: i64,
 ) -> Result<(), AppError>
 where
-    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
     sqlx::query(
-        "UPDATE memory SET summary = ?, importance = ?, resolution = 0, embedding = ?, created_turn = ? WHERE id = ?",
+        "UPDATE memory SET summary = $1, importance = $2, resolution = 0, embedding = $3, created_turn = $4 WHERE id = $5",
     )
     .bind(summary)
     .bind(importance)
@@ -278,23 +336,24 @@ pub async fn insert_memory<'e, E>(
     executor: E,
     summary: &str,
     importance: f64,
-    embedding: &[u8],
+    embedding: &pgvector::Vector,
     created_turn: i64,
 ) -> Result<i64, AppError>
 where
-    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
-    let result = sqlx::query(
+    let row: (i64,) = sqlx::query_as(
         "INSERT INTO memory (summary, importance, resolution, embedding, created_turn) \
-         VALUES (?, ?, 0, ?, ?)",
+         VALUES ($1, $2, 0, $3, $4) \
+         RETURNING id"
     )
     .bind(summary)
     .bind(importance)
     .bind(embedding)
     .bind(created_turn)
-    .execute(executor)
+    .fetch_one(executor)
     .await?;
-    Ok(result.last_insert_rowid())
+    Ok(row.0)
 }
 
 /// Mark messages as consolidated by their IDs.
@@ -303,15 +362,14 @@ pub async fn mark_messages_consolidated<'e, E>(
     ids: &[i64],
 ) -> Result<(), AppError>
 where
-    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
     if ids.is_empty() {
         return Ok(());
     }
-    // Build placeholders dynamically: "?,?,?"
-    let placeholders: Vec<&str> = ids.iter().map(|_| "?").collect();
+    let placeholders: Vec<String> = ids.iter().enumerate().map(|(i, _)| format!("${}", i + 1)).collect();
     let sql = format!(
-        "UPDATE message SET consolidated = 1 WHERE id IN ({})",
+        "UPDATE message SET consolidated = TRUE WHERE id IN ({})",
         placeholders.join(",")
     );
     let mut query = sqlx::query(&sql);
@@ -336,11 +394,11 @@ pub async fn insert_profile<'e, E>(
     update_cursor: i64,
 ) -> Result<(), AppError>
 where
-    E: sqlx::Executor<'e, Database = sqlx::Sqlite>,
+    E: sqlx::Executor<'e, Database = sqlx::Postgres>,
 {
     sqlx::query(
         "INSERT INTO user_profile (version, body, update_cursor) \
-         SELECT COALESCE(MAX(version), 0) + 1, ?, ? FROM user_profile",
+         SELECT COALESCE(MAX(version), 0) + 1, $1, $2 FROM user_profile",
     )
     .bind(body)
     .bind(update_cursor)
@@ -352,12 +410,12 @@ where
 /// Load memories created after the given cursor (for profile update).
 #[allow(dead_code)]
 pub async fn load_memories_since_cursor(
-    pool: &SqlitePool,
+    pool: &PgPool,
     cursor: i64,
 ) -> Result<Vec<MemoryRow>, AppError> {
     let rows = sqlx::query_as::<_, MemoryRow>(
         "SELECT id, summary, importance, resolution, embedding, created_turn \
-         FROM memory WHERE created_turn > ? ORDER BY created_turn",
+         FROM memory WHERE created_turn > $1 ORDER BY created_turn",
     )
     .bind(cursor)
     .fetch_all(pool)
@@ -372,17 +430,20 @@ pub async fn load_memories_since_cursor(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::client::encode_embedding;
+
+    fn dummy_embedding() -> pgvector::Vector {
+        pgvector::Vector::from(vec![0.0f32; 4096])
+    }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_insert_and_count(pool: SqlitePool) {
+    async fn test_insert_and_count(pool: PgPool) {
         insert_message(&pool, "user", "hello world").await.unwrap();
         insert_message(&pool, "assistant", "hi there").await.unwrap();
         assert_eq!(count_unconsolidated(&pool).await.unwrap(), 2);
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_turn_counter_atomic(pool: SqlitePool) {
+    async fn test_turn_counter_atomic(pool: PgPool) {
         let t1 = increment_turn_counter(&pool).await.unwrap();
         let t2 = increment_turn_counter(&pool).await.unwrap();
         let t3 = get_turn_counter(&pool).await.unwrap();
@@ -392,13 +453,13 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_get_latest_profile_none(pool: SqlitePool) {
+    async fn test_get_latest_profile_none(pool: PgPool) {
         let profile = get_latest_profile(&pool).await.unwrap();
         assert!(profile.is_none());
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_estimate_tokens(_pool: SqlitePool) {
+    async fn test_estimate_tokens(_pool: PgPool) {
         assert_eq!(estimate_tokens(""), 0);
         assert_eq!(estimate_tokens("a"), 1);
         assert_eq!(estimate_tokens("ab"), 1);
@@ -407,18 +468,17 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_load_all_memories_empty(pool: SqlitePool) {
+    async fn test_load_all_memories_empty(pool: PgPool) {
         let mems = load_all_memories(&pool).await.unwrap();
         assert!(mems.is_empty());
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_amplify_importance(pool: SqlitePool) {
-        // Insert a test memory.
-        let embedding = vec![0u8; 16]; // dummy BLOB
+    async fn test_amplify_importance(pool: PgPool) {
+        let embedding = dummy_embedding();
         sqlx::query(
             "INSERT INTO memory (summary, importance, embedding, created_turn) \
-             VALUES (?, ?, ?, ?)",
+             VALUES ($1, $2, $3, $4)",
         )
         .bind("test memory")
         .bind(0.5)
@@ -428,17 +488,23 @@ mod tests {
         .await
         .unwrap();
 
-        // Amplify by 0.2 → should become 0.7.
-        amplify_importance(&pool, 1, 0.2).await.unwrap();
-        let row: (f64,) = sqlx::query_as("SELECT importance FROM memory WHERE id = 1")
+        let id: (i64,) = sqlx::query_as("SELECT id FROM memory WHERE summary = $1")
+            .bind("test memory")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        amplify_importance(&pool, id.0, 0.2).await.unwrap();
+        let row: (f64,) = sqlx::query_as("SELECT importance FROM memory WHERE id = $1")
+            .bind(id.0)
             .fetch_one(&pool)
             .await
             .unwrap();
         assert!((row.0 - 0.7).abs() < 1e-6);
 
-        // Amplify by 0.5 → should be capped at 1.0 (0.7 + 0.5 > 1.0).
-        amplify_importance(&pool, 1, 0.5).await.unwrap();
-        let row: (f64,) = sqlx::query_as("SELECT importance FROM memory WHERE id = 1")
+        amplify_importance(&pool, id.0, 0.5).await.unwrap();
+        let row: (f64,) = sqlx::query_as("SELECT importance FROM memory WHERE id = $1")
+            .bind(id.0)
             .fetch_one(&pool)
             .await
             .unwrap();
@@ -446,11 +512,11 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_load_all_memories_with_data(pool: SqlitePool) {
-        let embedding = vec![0u8; 16];
+    async fn test_load_all_memories_with_data(pool: PgPool) {
+        let embedding = dummy_embedding();
         sqlx::query(
             "INSERT INTO memory (summary, importance, embedding, created_turn) \
-             VALUES (?, ?, ?, ?)",
+             VALUES ($1, $2, $3, $4)",
         )
         .bind("alpha")
         .bind(0.3)
@@ -462,7 +528,7 @@ mod tests {
 
         sqlx::query(
             "INSERT INTO memory (summary, importance, embedding, created_turn) \
-             VALUES (?, ?, ?, ?)",
+             VALUES ($1, $2, $3, $4)",
         )
         .bind("beta")
         .bind(0.8)
@@ -482,47 +548,51 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_decay_memory_importance(pool: SqlitePool) {
-        let emb = vec![0u8; 16];
-        // Insert 3 memories: old (turn 1), borderline (turn 50), new (turn 60)
-        sqlx::query("INSERT INTO memory (summary, importance, embedding, created_turn) VALUES (?, ?, ?, ?)")
+    async fn test_decay_memory_importance(pool: PgPool) {
+        let emb = dummy_embedding();
+        sqlx::query("INSERT INTO memory (summary, importance, embedding, created_turn) VALUES ($1, $2, $3, $4)")
             .bind("old").bind(0.8).bind(&emb).bind(1i64).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO memory (summary, importance, embedding, created_turn) VALUES (?, ?, ?, ?)")
+        sqlx::query("INSERT INTO memory (summary, importance, embedding, created_turn) VALUES ($1, $2, $3, $4)")
             .bind("borderline").bind(0.6).bind(&emb).bind(50i64).execute(&pool).await.unwrap();
-        sqlx::query("INSERT INTO memory (summary, importance, embedding, created_turn) VALUES (?, ?, ?, ?)")
+        sqlx::query("INSERT INTO memory (summary, importance, embedding, created_turn) VALUES ($1, $2, $3, $4)")
             .bind("new").bind(0.9).bind(&emb).bind(60i64).execute(&pool).await.unwrap();
 
-        // Decay with current_turn=100, decay_after=50 → memories with created_turn < 50 decay
         let affected = decay_memory_importance(&pool, 100, 50, 0.95).await.unwrap();
-        assert_eq!(affected, 1); // only "old" (turn 1) decays
+        assert_eq!(affected, 1);
 
-        // Check old memory was decayed (0.8 * 0.95 = 0.76)
-        let row: (f64,) = sqlx::query_as("SELECT importance FROM memory WHERE summary = 'old'")
+        let row: (f64,) = sqlx::query_as("SELECT importance FROM memory WHERE summary = $1")
+            .bind("old")
             .fetch_one(&pool).await.unwrap();
         assert!((row.0 - 0.76).abs() < 1e-6);
 
-        // New memory not decayed
-        let row: (f64,) = sqlx::query_as("SELECT importance FROM memory WHERE summary = 'new'")
+        let row: (f64,) = sqlx::query_as("SELECT importance FROM memory WHERE summary = $1")
+            .bind("new")
             .fetch_one(&pool).await.unwrap();
         assert!((row.0 - 0.9).abs() < 1e-6);
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_delete_memory(pool: SqlitePool) {
-        let emb = vec![0u8; 16];
-        sqlx::query("INSERT INTO memory (summary, importance, embedding, created_turn) VALUES (?, ?, ?, ?)")
+    async fn test_delete_memory(pool: PgPool) {
+        let emb = dummy_embedding();
+        sqlx::query("INSERT INTO memory (summary, importance, embedding, created_turn) VALUES ($1, $2, $3, $4)")
             .bind("to_delete").bind(0.1).bind(&emb).bind(1i64).execute(&pool).await.unwrap();
 
+        let id: (i64,) = sqlx::query_as("SELECT id FROM memory WHERE summary = $1")
+            .bind("to_delete")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
         assert_eq!(load_all_memories(&pool).await.unwrap().len(), 1);
-        delete_memory(&pool, 1).await.unwrap();
+        delete_memory(&pool, id.0).await.unwrap();
         assert_eq!(load_all_memories(&pool).await.unwrap().len(), 0);
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_insert_memory(pool: SqlitePool) {
-        let emb = vec![0u8; 16];
+    async fn test_insert_memory(pool: PgPool) {
+        let emb = dummy_embedding();
         let id = insert_memory(&pool, "test summary", 0.5, &emb, 1).await.unwrap();
-        assert_eq!(id, 1);
+        assert!(id > 0);
 
         let mems = load_all_memories(&pool).await.unwrap();
         assert_eq!(mems.len(), 1);
@@ -530,23 +600,29 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_mark_messages_consolidated(pool: SqlitePool) {
+    async fn test_mark_messages_consolidated(pool: PgPool) {
         insert_message(&pool, "user", "hello").await.unwrap();
         insert_message(&pool, "assistant", "hi").await.unwrap();
 
         assert_eq!(count_unconsolidated(&pool).await.unwrap(), 2);
-        mark_messages_consolidated(&pool, &[1, 2]).await.unwrap();
+        let ids: Vec<i64> = sqlx::query_as("SELECT id FROM message WHERE NOT consolidated")
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id,): (i64,)| id)
+            .collect();
+        mark_messages_consolidated(&pool, &ids).await.unwrap();
         assert_eq!(count_unconsolidated(&pool).await.unwrap(), 0);
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_mark_messages_consolidated_empty(pool: SqlitePool) {
-        // Should not error on empty list
+    async fn test_mark_messages_consolidated_empty(pool: PgPool) {
         mark_messages_consolidated(&pool, &[]).await.unwrap();
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_insert_profile(pool: SqlitePool) {
+    async fn test_insert_profile(pool: PgPool) {
         insert_profile(&pool, "user likes cats", 10).await.unwrap();
 
         let profile = get_latest_profile(&pool).await.unwrap().unwrap();
@@ -554,7 +630,6 @@ mod tests {
         assert_eq!(profile.body, "user likes cats");
         assert_eq!(profile.update_cursor, 10);
 
-        // Insert another version
         insert_profile(&pool, "updated profile", 20).await.unwrap();
         let profile = get_latest_profile(&pool).await.unwrap().unwrap();
         assert_eq!(profile.version, 2);
@@ -562,11 +637,16 @@ mod tests {
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_degrade_memory_summary_only_preserves_embedding(pool: SqlitePool) {
-        let original_embedding = encode_embedding(&[1.0f32, 0.0, 0.0, 0.5]);
+    async fn test_degrade_memory_summary_only_preserves_embedding(pool: PgPool) {
+        let original_embedding = {
+            let mut v = vec![0.0f32; 4096];
+            v[0] = 1.0;
+            v[3] = 0.5;
+            pgvector::Vector::from(v)
+        };
         sqlx::query(
             "INSERT INTO memory (summary, importance, resolution, embedding, created_turn) \
-             VALUES (?, ?, 0, ?, ?)",
+             VALUES ($1, $2, 0, $3, $4)",
         )
         .bind("original summary")
         .bind(0.5)
@@ -576,23 +656,45 @@ mod tests {
         .await
         .unwrap();
 
-        degrade_memory_summary_only(&pool, 1, "vague memory").await.unwrap();
+        let id: (i64,) = sqlx::query_as("SELECT id FROM memory WHERE summary = $1")
+            .bind("original summary")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        degrade_memory_summary_only(&pool, id.0, "vague memory").await.unwrap();
 
         let mems = load_all_memories(&pool).await.unwrap();
         assert_eq!(mems.len(), 1);
         assert_eq!(mems[0].summary, "vague memory");
         assert_eq!(mems[0].resolution, 1);
         // Embedding must be preserved exactly (not re-generated from vague text).
-        assert_eq!(mems[0].embedding, original_embedding);
+        let stored: Vec<f32> = mems[0].embedding.clone().into();
+        let original: Vec<f32> = original_embedding.clone().into();
+        assert_eq!(stored, original);
     }
 
     #[sqlx::test(migrations = "./migrations")]
-    async fn test_reactivate_memory(pool: SqlitePool) {
-        let old_embedding = encode_embedding(&[0.1f32, 0.2, 0.3, 0.4]);
-        let new_embedding = encode_embedding(&[0.9f32, 0.8, 0.7, 0.6]);
+    async fn test_reactivate_memory(pool: PgPool) {
+        let old_embedding = {
+            let mut v = vec![0.0f32; 4096];
+            v[0] = 0.1;
+            v[1] = 0.2;
+            v[2] = 0.3;
+            v[3] = 0.4;
+            pgvector::Vector::from(v)
+        };
+        let new_embedding = {
+            let mut v = vec![0.0f32; 4096];
+            v[0] = 0.9;
+            v[1] = 0.8;
+            v[2] = 0.7;
+            v[3] = 0.6;
+            pgvector::Vector::from(v)
+        };
         sqlx::query(
             "INSERT INTO memory (summary, importance, resolution, embedding, created_turn) \
-             VALUES (?, ?, 1, ?, ?)",
+             VALUES ($1, $2, 1, $3, $4)",
         )
         .bind("old vague memory")
         .bind(0.15)
@@ -602,7 +704,13 @@ mod tests {
         .await
         .unwrap();
 
-        reactivate_memory(&pool, 1, "fresh summary", 0.5, &new_embedding, 20)
+        let id: (i64,) = sqlx::query_as("SELECT id FROM memory WHERE summary = $1")
+            .bind("old vague memory")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+
+        reactivate_memory(&pool, id.0, "fresh summary", 0.5, &new_embedding, 20)
             .await
             .unwrap();
 
@@ -611,7 +719,9 @@ mod tests {
         assert_eq!(mems[0].summary, "fresh summary");
         assert!((mems[0].importance - 0.5).abs() < 1e-6);
         assert_eq!(mems[0].resolution, 0);
-        assert_eq!(mems[0].embedding, new_embedding);
+        let stored: Vec<f32> = mems[0].embedding.clone().into();
+        let expected: Vec<f32> = new_embedding.clone().into();
+        assert_eq!(stored, expected);
         assert_eq!(mems[0].created_turn, 20);
     }
 }

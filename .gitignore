@@ -1,1 +1,7 @@
 /target
+/config.toml
+/reverie.db
+/reverie-e2e.db
+/reverie-e2e.db-shm
+/reverie-e2e.db-wal
+/db_data/

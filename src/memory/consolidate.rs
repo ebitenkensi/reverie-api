@@ -2,7 +2,7 @@
 //!
 //! See REQUIREMENTS.md §7.6 and FR-4.4.
 
-use sqlx::SqlitePool;
+use sqlx::PgPool;
 use std::time::Instant;
 
 use crate::config::Config;
@@ -18,7 +18,7 @@ use crate::memory::store;
 /// 4. Generate embeddings and insert memories
 /// 5. Mark messages as consolidated
 pub async fn consolidate(
-    pool: &SqlitePool,
+    pool: &PgPool,
     http_client: &reqwest::Client,
     chat_base_url: &str,
     embedding_base_url: &str,
@@ -79,22 +79,10 @@ pub async fn consolidate(
         return Ok(());
     }
 
-    // 5. Load all existing memories for merge detection.
-    let existing_memories = store::load_all_memories(pool).await?;
-    let existing_embeddings: Vec<(i64, Vec<f32>)> = existing_memories
-        .iter()
-        .map(|m| (m.id, llm::client::decode_embedding(&m.embedding)))
-        .collect();
-
-    // 6. Generate embeddings and insert or merge memories in a transaction.
+    // 5. Generate embeddings and insert or merge memories in a transaction.
     let mut tx = pool.begin().await.map_err(AppError::Database)?;
     let mut inserted_count = 0usize;
     let mut merged_count = 0usize;
-
-    // Mutable list tracking embeddings available for merge detection.
-    // Newly inserted memories are added so that summaries within the same
-    // batch that discuss the same topic are merged rather than duplicated.
-    let mut live_embeddings = existing_embeddings;
 
     for summary in &summaries {
         let embedding_result = llm::client::generate_embedding(
@@ -114,39 +102,38 @@ pub async fn consolidate(
             }
         };
 
-        let embedding_bytes = llm::client::encode_embedding(&embedding_vec);
+        let pgvec = pgvector::Vector::from(embedding_vec);
 
-        if let Some((id, sim)) = crate::memory::search::find_merge_candidate(
-            &embedding_vec,
-            &live_embeddings,
+        if let Some((id, sim)) = store::find_merge_candidate_db(
+            &mut *tx,
+            &pgvec,
             config.memory.merge_threshold,
-        ) {
+        ).await? {
             store::reactivate_memory(
                 &mut *tx,
                 id,
                 summary,
                 config.memory.initial_importance,
-                &embedding_bytes,
+                &pgvec,
                 current_turn,
             )
             .await?;
             tracing::info!("merged memory {id}: similarity {sim:.3}");
             merged_count += 1;
         } else {
-            let id = store::insert_memory(
+            let _id = store::insert_memory(
                 &mut *tx,
                 summary,
                 config.memory.initial_importance,
-                &embedding_bytes,
+                &pgvec,
                 current_turn,
             )
             .await?;
-            live_embeddings.push((id, embedding_vec));
             inserted_count += 1;
         }
     }
 
-    // 7. Mark messages as consolidated only if at least one memory was processed.
+    // 6. Mark messages as consolidated only if at least one memory was processed.
     let processed_count = inserted_count + merged_count;
     if processed_count > 0 && !msg_ids.is_empty() {
         store::mark_messages_consolidated(&mut *tx, &msg_ids).await?;

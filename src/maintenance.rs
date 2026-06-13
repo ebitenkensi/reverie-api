@@ -231,7 +231,7 @@ async fn degrade_memories(
 
 /// Delete memories that meet the deletion criteria.
 async fn delete_memories(
-    pool: &sqlx::SqlitePool,
+    pool: &sqlx::PgPool,
     current_turn: i64,
     config: &Config,
 ) -> Result<usize, AppError> {
@@ -258,13 +258,13 @@ mod tests {
     use super::*;
     use crate::memory::store::MemoryRow;
 
-    fn make_memory(id: i64, importance: f64, resolution: i64) -> MemoryRow {
+    fn make_memory(id: i64, importance: f64, resolution: i32) -> MemoryRow {
         MemoryRow {
             id,
             summary: String::new(),
             importance,
             resolution,
-            embedding: vec![],
+            embedding: pgvector::Vector::from(vec![0.0f32; 4096]),
             created_turn: 1,
         }
     }
