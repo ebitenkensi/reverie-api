@@ -1,28 +1,9 @@
-//! Configuration loading and management.
+//! Configuration loading via environment variables.
 //!
-//! Loads configuration from a TOML file (path via `--config` CLI arg or
-//! `REVERIE_CONFIG` env var, default `./config.toml`) and applies
-//! `REVERIE_<SECTION>_<KEY>` environment variable overrides.
+//! Loads `.env` file (if present) then reads `REVERIE_*` environment variables.
+//! Shell/container env vars take precedence over `.env` values (dotenvy behavior).
 
-use clap::Parser;
-use serde::Deserialize;
 use std::fmt;
-use thiserror::Error;
-
-// ---------------------------------------------------------------------------
-// Error type
-// ---------------------------------------------------------------------------
-
-/// Errors specific to configuration loading.
-#[derive(Error, Debug)]
-pub enum ConfigError {
-    /// I/O error reading the config file (e.g. permission denied).
-    #[error("failed to read config file: {0}")]
-    Io(#[from] std::io::Error),
-    /// TOML parse error in the config file.
-    #[error("failed to parse config file: {0}")]
-    Parse(#[from] toml::de::Error),
-}
 
 // ---------------------------------------------------------------------------
 // Secret string wrapper (masks contents in Debug output)
@@ -65,22 +46,12 @@ impl From<String> for SecretString {
     }
 }
 
-impl<'de> Deserialize<'de> for SecretString {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: serde::Deserializer<'de>,
-    {
-        String::deserialize(deserializer).map(SecretString)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Sub-config types
 // ---------------------------------------------------------------------------
 
 /// Server listening address and database connection URL.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone)]
 pub struct ServerConfig {
     /// Bind address, e.g. `127.0.0.1:8087`.
     pub listen: String,
@@ -98,8 +69,7 @@ impl Default for ServerConfig {
 }
 
 /// Upstream chat-completion endpoint configuration.
-#[derive(Clone, Deserialize)]
-#[serde(default)]
+#[derive(Clone)]
 pub struct UpstreamConfig {
     /// Base URL of the upstream chat-completion API.
     pub chat_base_url: String,
@@ -127,8 +97,7 @@ impl Default for UpstreamConfig {
 }
 
 /// Embedding endpoint configuration.
-#[derive(Clone, Deserialize)]
-#[serde(default)]
+#[derive(Clone)]
 pub struct EmbeddingConfig {
     /// Base URL of the embedding API.
     pub base_url: String,
@@ -160,8 +129,7 @@ impl Default for EmbeddingConfig {
 }
 
 /// Parameters for the meta-generation (dynamic system prompt) call.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone)]
 pub struct MetaConfig {
     /// Model override. Empty means use the client request's model.
     pub model: String,
@@ -198,8 +166,7 @@ impl Default for MetaConfig {
 }
 
 /// Memory-system tuning parameters.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone)]
 pub struct MemoryConfig {
     /// Number of top-K memories to retrieve during similarity search.
     pub top_k: u32,
@@ -260,8 +227,7 @@ impl Default for MemoryConfig {
 // ---------------------------------------------------------------------------
 
 /// Application-wide configuration.
-#[derive(Debug, Clone, Deserialize, Default)]
-#[serde(default)]
+#[derive(Debug, Clone)]
 pub struct Config {
     /// Server settings.
     pub server: ServerConfig,
@@ -275,22 +241,16 @@ pub struct Config {
     pub memory: MemoryConfig,
 }
 
-// ---------------------------------------------------------------------------
-// CLI argument parsing
-// ---------------------------------------------------------------------------
-
-/// Command-line interface definition.
-#[derive(Parser)]
-#[command(name = "reverie-api", version, about = "OpenAI-compatible proxy with long-term memory")]
-struct Cli {
-    /// Path to the TOML configuration file.
-    #[arg(
-        short = 'c',
-        long = "config",
-        env = "REVERIE_CONFIG",
-        default_value = "./config.toml"
-    )]
-    config: String,
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig::default(),
+            upstream: UpstreamConfig::default(),
+            embedding: EmbeddingConfig::default(),
+            meta: MetaConfig::default(),
+            memory: MemoryConfig::default(),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -299,46 +259,28 @@ struct Cli {
 
 /// Parse an env-var string into `u32`, updating the field on success.
 /// Logs a warning on parse failure.
-fn override_u32(field: &mut u32, name: &str, val: &str) -> bool {
+fn override_u32(field: &mut u32, name: &str, val: &str) {
     match val.parse::<u32>() {
-        Ok(parsed) => {
-            *field = parsed;
-            true
-        }
-        Err(e) => {
-            tracing::warn!("ignoring env var {name}: failed to parse {val:?} as u32: {e}");
-            false
-        }
+        Ok(parsed) => *field = parsed,
+        Err(e) => tracing::warn!("ignoring env var {name}: failed to parse {val:?} as u32: {e}"),
     }
 }
 
 /// Parse an env-var string into `f64`, updating the field on success.
 /// Logs a warning on parse failure.
-fn override_f64(field: &mut f64, name: &str, val: &str) -> bool {
+fn override_f64(field: &mut f64, name: &str, val: &str) {
     match val.parse::<f64>() {
-        Ok(parsed) => {
-            *field = parsed;
-            true
-        }
-        Err(e) => {
-            tracing::warn!("ignoring env var {name}: failed to parse {val:?} as f64: {e}");
-            false
-        }
+        Ok(parsed) => *field = parsed,
+        Err(e) => tracing::warn!("ignoring env var {name}: failed to parse {val:?} as f64: {e}"),
     }
 }
 
 /// Parse an env-var string into `bool`, updating the field on success.
 /// Logs a warning on parse failure.
-fn override_bool(field: &mut bool, name: &str, val: &str) -> bool {
+fn override_bool(field: &mut bool, name: &str, val: &str) {
     match val.parse::<bool>() {
-        Ok(parsed) => {
-            *field = parsed;
-            true
-        }
-        Err(e) => {
-            tracing::warn!("ignoring env var {name}: failed to parse {val:?} as bool: {e}");
-            false
-        }
+        Ok(parsed) => *field = parsed,
+        Err(e) => tracing::warn!("ignoring env var {name}: failed to parse {val:?} as bool: {e}"),
     }
 }
 
@@ -441,30 +383,20 @@ fn apply_env_overrides(config: &mut Config) {
 // Public API
 // ---------------------------------------------------------------------------
 
-/// Load configuration from file + environment variable overrides.
+/// Load configuration from environment variables.
 ///
-/// The config file path is determined by (in order of priority):
-/// 1. `--config` CLI argument
-/// 2. `REVERIE_CONFIG` environment variable
-/// 3. Default value `./config.toml`
-///
-/// If the file does not exist, defaults are used for all values.
-/// After parsing the TOML file, `REVERIE_<SECTION>_<KEY>` environment
-/// variables override individual fields.
-pub fn load() -> Result<Config, ConfigError> {
-    let cli = Cli::parse();
-    let path = &cli.config;
+/// Reads `.env` file first (if present in the current directory), then
+/// applies `REVERIE_<SECTION>_<KEY>` environment variable overrides.
+/// Shell/container env vars take precedence over `.env` values.
+pub fn load() -> Config {
+    // Load .env file (silently ignore if missing).
+    match dotenvy::dotenv() {
+        Ok(path) => tracing::debug!("loaded .env from {}", path.display()),
+        Err(dotenvy::Error::Io(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!("failed to load .env: {e}"),
+    }
 
-    let content = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            tracing::warn!("Config file not found: {path}; using defaults");
-            String::new()
-        }
-        Err(e) => return Err(ConfigError::Io(e)),
-    };
-
-    let mut config: Config = toml::from_str(&content)?;
+    let mut config = Config::default();
     apply_env_overrides(&mut config);
 
     // Validate enum-like string fields.
@@ -477,5 +409,5 @@ pub fn load() -> Result<Config, ConfigError> {
         config.meta.synthesis = "llm".into();
     }
 
-    Ok(config)
+    config
 }

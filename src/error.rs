@@ -9,8 +9,6 @@ use axum::Json;
 use serde_json::json;
 use thiserror::Error;
 
-use crate::config::ConfigError;
-
 /// Top-level application error type.
 ///
 /// Each variant corresponds to a failure domain in the system.
@@ -45,12 +43,6 @@ pub enum AppError {
     /// Background maintenance task failure.
     #[error("maintenance task failed: {0}")]
     Maintenance(String),
-}
-
-impl From<ConfigError> for AppError {
-    fn from(e: ConfigError) -> Self {
-        AppError::Config(e.to_string())
-    }
 }
 
 impl IntoResponse for AppError {

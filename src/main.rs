@@ -83,12 +83,12 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     // Load configuration.
-    let config = config::load().context("failed to load configuration")?;
+    let config = config::load();
 
     if config.meta.model.is_empty() {
         tracing::warn!(
             "meta.model is not configured — consolidation and degradation will be skipped. \
-             Set meta.model in config or REVERIE_META_MODEL env var to enable memory creation."
+             Set REVERIE_META_MODEL in .env or the environment to enable memory creation."
         );
     }
 

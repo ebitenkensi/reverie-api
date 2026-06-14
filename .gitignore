@@ -1,5 +1,5 @@
 /target
-/config.toml
+.env
 /reverie.db
 /reverie-e2e.db
 /reverie-e2e.db-shm

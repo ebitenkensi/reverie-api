@@ -101,7 +101,7 @@ OpenAI 互換チャット補完 API のクライアントとアップストリ�
 ### FR-5 設定
 
 - **FR-5.1** SPEC.md §9 の全パラメータと、上流 URL・埋め込み URL・モデル名・待受アドレス・
-  DB パスを TOML 設定ファイル + 環境変数で外部から調整可能とする（§8 参照）。
+  DB 接続URLを環境変数で外部から調整可能とする（§8 参照）。
 
 ---
 
@@ -127,10 +127,10 @@ OpenAI 互換チャット補完 API のクライアントとアップストリ�
 | Web | axum 0.8 | 同上。SSE 中継は `axum::body::Body::from_stream` で実現 |
 | 非同期 | tokio 1 (`macros`, `rt-multi-thread`, `net`, `signal`) | |
 | HTTP クライアント | reqwest 0.12 (`json`, `rustls-tls`, `stream`) | 上流転送・埋め込み・メタ生成 |
-| DB | SQLite + sqlx 0.8 (`runtime-tokio`, `sqlite`, `migrate`, `chrono`) | 単一利用者・単一ファイルで十分。`migrations/` で管理 |
-| ベクトル検索 | アプリ内総当たりコサイン類似度 | 忘却カスケードにより memory 件数は高々数百〜数千。拡張（sqlite-vec 等）は不要。埋め込みは BLOB（f32 リトルエンディアン連結）で保存 |
+| DB | PostgreSQL + pgvector + sqlx 0.8 (`runtime-tokio`, `postgres`, `migrate`, `chrono`, `macros`) | pgvector でコサイン類似度検索。`migrations/` で管理 |
+| ベクトル検索 | pgvector (`<=>` 演算子) | 忘却カスケードにより memory 件数は高々数百〜数千。pgvector でコサイン類似度を計算 |
 | シリアライズ | serde / serde_json | リクエスト透過のため `Value` ベースで操作 |
-| 設定 | toml + 環境変数 | |
+| 設定 | 環境変数 (`.env`) | dotenvy で `.env` を読み込み、`REVERIE_<SECTION>_<KEY>` 形式で指定 |
 | ログ | tracing + tracing-subscriber | |
 | エラー | thiserror（ライブラリ層）/ anyhow（バイナリ層） | |
 
@@ -147,7 +147,7 @@ OpenAI 互換チャット補完 API のクライアントとアップストリ�
 flowchart LR
     client["クライアント<br>(無改変)"]
     subgraph reverie["reverie-api"]
-        db[("SQLite<br>reverie.db")]
+        db[("PostgreSQL<br>pgvector")]
     end
     chat["チャット上流<br>(OpenAI互換)"]
     embed["埋め込み上流<br>/v1/embeddings"]
@@ -165,7 +165,7 @@ flowchart LR
 ```
 src/
 ├── main.rs              # 起動・設定読込・ルーティング・AppState 構築
-├── config.rs            # Config 構造体、TOML + 環境変数の読込
+├── config.rs            # Config 構造体、環境変数の読込
 ├── error.rs             # ドメインエラー型
 ├── proxy/
 │   ├── mod.rs
@@ -195,7 +195,7 @@ migrations/
   `UPDATE ... SET turn_counter = turn_counter + 1 RETURNING turn_counter` で原子的に行う。
 - メンテナンスは `tokio::spawn` で起動し、`AppState` 内の `AtomicBool`
   （compare_exchange）で多重起動を排他する。
-- SQLite は WAL モードで開く（読み書きの競合緩和）。
+- PostgreSQL は標準的な MVCC で読み書きの競合を緩和する。
 
 ---
 
@@ -204,43 +204,44 @@ migrations/
 `migrations/0001_init.sql`:
 
 ```sql
+CREATE EXTENSION IF NOT EXISTS vector;
+
 CREATE TABLE message (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    role          TEXT    NOT NULL CHECK (role IN ('user', 'assistant')),
-    content       TEXT    NOT NULL,
-    token_est     INTEGER NOT NULL,              -- 概算トークン数（§7.5）
-    consolidated  INTEGER NOT NULL DEFAULT 0,    -- 統合済みフラグ (0/1)
-    created_at    TEXT    NOT NULL DEFAULT (datetime('now'))
+    id            BIGSERIAL PRIMARY KEY,
+    role          TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+    content       TEXT NOT NULL,
+    token_est     BIGINT NOT NULL,
+    consolidated  BOOLEAN NOT NULL DEFAULT FALSE,
+    created_at    TEXT NOT NULL DEFAULT TO_CHAR(NOW(), 'YYYY-MM-DD HH24:MI:SS')
 );
-CREATE INDEX idx_message_unconsolidated ON message (consolidated) WHERE consolidated = 0;
+CREATE INDEX idx_message_unconsolidated ON message (consolidated) WHERE NOT consolidated;
 
 CREATE TABLE memory (
-    id            INTEGER PRIMARY KEY AUTOINCREMENT,
-    summary       TEXT    NOT NULL,
-    importance    REAL    NOT NULL,              -- 0.0..=1.0
-    resolution    INTEGER NOT NULL DEFAULT 0,    -- 0=鮮明, 1=曖昧化済み
-    embedding     BLOB    NOT NULL,              -- f32 LE 連結
-    created_turn  INTEGER NOT NULL,              -- 生成時点のターンカウンタ
-    updated_at    TEXT    NOT NULL DEFAULT (datetime('now'))
+    id            BIGSERIAL PRIMARY KEY,
+    summary       TEXT NOT NULL,
+    importance    DOUBLE PRECISION NOT NULL,  -- 0.0..=1.0
+    resolution    INTEGER NOT NULL DEFAULT 0, -- 0=鮮明, 1=曖昧化済み
+    embedding     vector(4096) NOT NULL,       -- pgvector拡張型
+    created_turn  BIGINT NOT NULL,
+    updated_at    TEXT NOT NULL DEFAULT TO_CHAR(NOW(), 'YYYY-MM-DD HH24:MI:SS')
 );
 
 CREATE TABLE user_profile (
-    version       INTEGER PRIMARY KEY,           -- 単調増加（手動採番: MAX+1）
-    body          TEXT    NOT NULL,
-    update_cursor INTEGER NOT NULL,              -- 取り込み済み memory の created_turn
-    created_at    TEXT    NOT NULL DEFAULT (datetime('now'))
+    version       BIGINT PRIMARY KEY,          -- 単調増加（手動採番: MAX+1）
+    body          TEXT NOT NULL,
+    update_cursor BIGINT NOT NULL,             -- 取り込み済み memory の created_turn
+    created_at    TEXT NOT NULL DEFAULT TO_CHAR(NOW(), 'YYYY-MM-DD HH24:MI:SS')
 );
 
 CREATE TABLE system_state (
     id            INTEGER PRIMARY KEY CHECK (id = 1),  -- 単一レコード強制
-    turn_counter  INTEGER NOT NULL DEFAULT 0
+    turn_counter  BIGINT NOT NULL DEFAULT 0
 );
 INSERT INTO system_state (id, turn_counter) VALUES (1, 0);
 ```
 
-embedding の次元数は埋め込みモデルに従う（qwen3-embedding: 1024 等）。
-次元はスキーマで固定せず、検索時に長さ不一致のレコードを類似度 0 として扱う
-（モデル変更時の混在に対する安全弁）。
+embedding の次元数は埋め込みモデルに従う（Qwen3-VL-Embedding-8B: 4096 等）。
+pgvector の `<=>` 演算子でコサイン類似度を計算する（`1 - (embedding <=> query)`）。
 
 ---
 
@@ -263,11 +264,9 @@ embedding の次元数は埋め込みモデルに従う（qwen3-embedding: 1024 
 
 ### 7.2 類似検索
 
-- 類似度: コサイン類似度。`search.rs` の純粋関数
-  `fn top_k(query: &[f32], memories: &[(Id, Vec<f32>)], k: usize) -> Vec<(Id, f32)>`。
-- 全 memory の `(id, embedding, importance, resolution, summary)` を一括ロードして計算する。
-  件数が忘却で抑制される前提のため、近似索引は導入しない。
-- 類似度の足切り閾値は v1 では設けない（上位 K のみ）。
+- 類似度: pgvector の `<=>` 演算子によるコサイン距離。`1 - (embedding <=> query)` で類似度に変換する。
+- SQL で上位K件を取得し、アプリ側で足切り閾値を適用する。
+- 件数が忘却で抑制される前提のため、近似索引は導入しない。
 
 ### 7.3 メタ生成（動的システムプロンプト合成）
 
@@ -322,39 +321,40 @@ embedding の次元数は埋め込みモデルに従う（qwen3-embedding: 1024 
 
 ## 8. 設定仕様
 
-`config.toml`（パスは `--config` 引数または `REVERIE_CONFIG` 環境変数、既定 `./config.toml`）。
-環境変数 `REVERIE_<SECTION>_<KEY>`（例: `REVERIE_UPSTREAM_CHAT_BASE_URL`）が TOML を上書きする。
+`.env` ファイルまたはシェル/コンテナ環境変数で `REVERIE_<SECTION>_<KEY>` 形式で指定する。
+シェル/コンテナ環境変数が `.env` の値より優先される（dotenvy の仕様）。
+全項目に既定値があり、省略可能。
 
-```toml
-[server]
-listen = "127.0.0.1:8087"        # 待受アドレス
-db_path = "./reverie.db"
+```env
+REVERIE_SERVER_LISTEN=127.0.0.1:8087
+REVERIE_SERVER_DATABASE_URL=postgres://reverie:reverie@localhost:5432/reverie
 
-[upstream]
-chat_base_url = "http://localhost:8080/v1"   # チャット上流
-api_key = ""                                  # 空なら Authorization を付与しない
+REVERIE_UPSTREAM_CHAT_BASE_URL=http://localhost:8080/v1   # チャット上流
+REVERIE_UPSTREAM_API_KEY=                                  # 空なら Authorization を付与しない
 
-[embedding]
-base_url = "http://localhost:8080/v1"
-model = "qwen3-embedding"
-api_key = ""
+REVERIE_EMBEDDING_BASE_URL=http://localhost:8080/v1
+REVERIE_EMBEDDING_MODEL=qwen3-embedding
+REVERIE_EMBEDDING_API_KEY=
 
-[meta]
-model = ""                # 空ならクライアント要求の model を流用
-temperature = 0.3
-max_tokens = 512
+REVERIE_META_MODEL=                # 空ならクライアント要求の model を流用
+REVERIE_META_TEMPERATURE=0.3
+REVERIE_META_MAX_TOKENS=512
+REVERIE_META_DISABLE_THINKING=false  # 推論モデルの思考出力を抑制
+REVERIE_META_SYNTHESIS=llm           # llm または template
 
-[memory]
-top_k = 3                 # 類似検索の取得件数 K
-maintenance_threshold = 20 # メンテ閾値 N
-initial_importance = 0.5
-amplification = 0.05
-decay_rate = 0.95
-decay_after_turns = 50
-degrade_threshold = 0.3
-min_importance = 0.1
-delete_grace_turns = 200
-profile_max_chars = 2000
+REVERIE_MEMORY_TOP_K=3                 # 類似検索の取得件数 K
+REVERIE_MEMORY_SIMILARITY_THRESHOLD=0.0 # 類似度の足切り閾値（0.0=無効）
+REVERIE_MEMORY_MAINTENANCE_THRESHOLD=20 # メンテ閾値 N
+REVERIE_MEMORY_INITIAL_IMPORTANCE=0.5
+REVERIE_MEMORY_AMPLIFICATION=0.05
+REVERIE_MEMORY_DECAY_RATE=0.95
+REVERIE_MEMORY_DECAY_AFTER_TURNS=50
+REVERIE_MEMORY_DEGRADE_THRESHOLD=0.3
+REVERIE_MEMORY_MIN_IMPORTANCE=0.1
+REVERIE_MEMORY_DELETE_GRACE_TURNS=200
+REVERIE_MEMORY_PROFILE_MAX_CHARS=2000
+REVERIE_MEMORY_DEGRADE_BATCH_LIMIT=0   # 1メンテサイクルあたりの劣化上限（0=無制限）
+REVERIE_MEMORY_MERGE_THRESHOLD=0.85    # 重複統合の類似度閾値
 ```
 
 ---

@@ -20,9 +20,7 @@ services:
     build:
       context: .
       dockerfile: Containerfile
-    environment:
-      REVERIE_SERVER_LISTEN: "0.0.0.0:8087"
-      REVERIE_SERVER_DATABASE_URL: "postgres://reverie:reverie@db:5432/reverie"
+    env_file: .env
     ports:
       - "8087:8087"
     depends_on:

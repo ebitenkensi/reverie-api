@@ -11,11 +11,12 @@ OpenAI 互換チャット補完 API のクライアントとアップストリ�
 - **コサイン類似度検索**: 埋め込みベクトルによる関連記憶の検索（ベクトルDB不要）
 - **忘却カスケード**: 減衰 → 劣化 → 削除による自然な記憶の消失
 - **ストリーム対応**: SSE 中継 + `delta.content` 蓄積。クライアント切断時は部分内容を破棄
-- **単一バイナリ**: 外部ミドルウェア不要。SQLite 単一ファイルで全状態を管理
+- **単一バイナリ**: 外部ミドルウェア不要。設定は `.env` ファイル一本化
 
 ## 必要条件
 
 - Rust 2024 edition（1.85+）
+- PostgreSQL（pgvector 拡張）
 - 上流 OpenAI 互換サーバ（llama.cpp server, Ollama 等）
 - 埋め込みモデルを提供するサーバ（同一エンドポイントで可）
 
@@ -27,51 +28,51 @@ cargo build --release
 
 ## 設定
 
-`config.toml.example` を `config.toml` にコピーして調整:
+`.env.example` を `.env` にコピーして調整:
 
 ```sh
-cp config.toml.example config.toml
+cp .env.example .env
 ```
 
-環境変数 `REVERIE_<SECTION>_<KEY>` で TOML 値を上書き可能:
+`.env` では `REVERIE_<SECTION>_<KEY>` 形式の環境変数で設定します。
+シェルやコンテナで既に設定されている環境変数は `.env` の値より優先されます。
 
 ```sh
-export REVERIE_UPSTREAM_CHAT_BASE_URL=http://my-llm:8080/v1
-export REVERIE_EMBEDDING_BASE_URL=http://my-llm:8080/v1
-export REVERIE_SERVER_LISTEN=0.0.0.0:8087
+# .env の例
+REVERIE_UPSTREAM_CHAT_BASE_URL=http://my-llm:8080/v1
+REVERIE_EMBEDDING_BASE_URL=http://my-llm:8080/v1
+REVERIE_SERVER_LISTEN=0.0.0.0:8087
 ```
 
 ### 主要パラメータ
 
-| パラメータ | 既定値 | 説明 |
+| 環境変数 | 既定値 | 説明 |
 |---|---|---|
-| `server.listen` | `127.0.0.1:8087` | 待受アドレス |
-| `server.db_path` | `./reverie.db` | SQLite データベースパス |
-| `upstream.chat_base_url` | `http://localhost:8080/v1` | チャット上流URL |
-| `upstream.api_key` | `""` | チャット上流APIキー（空なら認証なし） |
-| `embedding.base_url` | `http://localhost:8080/v1` | 埋め込み上流URL |
-| `embedding.model` | `qwen3-embedding` | 埋め込みモデル名 |
-| `embedding.api_key` | `""` | 埋め込み上流APIキー |
-| `meta.model` | `""` | メタ生成モデル（空ならリクエストのmodel流用） |
-| `meta.temperature` | `0.3` | メタ生成温度 |
-| `meta.max_tokens` | `512` | メタ生成最大トークン数 |
-| `memory.top_k` | `3` | 類似検索取得件数 |
-| `memory.maintenance_threshold` | `20` | メンテナンス発動閾値 |
-| `memory.initial_importance` | `0.5` | 新規記憶の初期重要度 |
-| `memory.amplification` | `0.05` | 検索時の重要度増幅量 |
-| `memory.decay_rate` | `0.95` | メンテナンス時の減衰率 |
-| `memory.decay_after_turns` | `50` | 減衰開始ターン数 |
-| `memory.degrade_threshold` | `0.3` | 劣化閾値 |
-| `memory.min_importance` | `0.1` | 削除最低重要度 |
-| `memory.delete_grace_turns` | `200` | 削除猶予ターン数 |
-| `memory.profile_max_chars` | `2000` | 人物像最大文字数 |
+| `REVERIE_SERVER_LISTEN` | `127.0.0.1:8087` | 待受アドレス |
+| `REVERIE_SERVER_DATABASE_URL` | `postgres://reverie:reverie@localhost:5432/reverie` | PostgreSQL 接続URL |
+| `REVERIE_UPSTREAM_CHAT_BASE_URL` | `http://localhost:8080/v1` | チャット上流URL |
+| `REVERIE_UPSTREAM_API_KEY` | `""` | チャット上流APIキー（空なら認証なし） |
+| `REVERIE_EMBEDDING_BASE_URL` | `http://localhost:8080/v1` | 埋め込み上流URL |
+| `REVERIE_EMBEDDING_MODEL` | `qwen3-embedding` | 埋め込みモデル名 |
+| `REVERIE_EMBEDDING_API_KEY` | `""` | 埋め込み上流APIキー |
+| `REVERIE_META_MODEL` | `""` | メタ生成モデル（空ならリクエストのmodel流用） |
+| `REVERIE_META_TEMPERATURE` | `0.3` | メタ生成温度 |
+| `REVERIE_META_MAX_TOKENS` | `512` | メタ生成最大トークン数 |
+| `REVERIE_MEMORY_TOP_K` | `3` | 類似検索取得件数 |
+| `REVERIE_MEMORY_MAINTENANCE_THRESHOLD` | `20` | メンテナンス発動閾値 |
+| `REVERIE_MEMORY_INITIAL_IMPORTANCE` | `0.5` | 新規記憶の初期重要度 |
+| `REVERIE_MEMORY_AMPLIFICATION` | `0.05` | 検索時の重要度増幅量 |
+| `REVERIE_MEMORY_DECAY_RATE` | `0.95` | メンテナンス時の減衰率 |
+| `REVERIE_MEMORY_DECAY_AFTER_TURNS` | `50` | 減衰開始ターン数 |
+| `REVERIE_MEMORY_DEGRADE_THRESHOLD` | `0.3` | 劣化閾値 |
+| `REVERIE_MEMORY_MIN_IMPORTANCE` | `0.1` | 削除最低重要度 |
+| `REVERIE_MEMORY_DELETE_GRACE_TURNS` | `200` | 削除猶予ターン数 |
+| `REVERIE_MEMORY_PROFILE_MAX_CHARS` | `2000` | 人物像最大文字数 |
 
 ## 起動
 
 ```sh
 cargo run --release
-# または
-./reverie-api -c /path/to/config.toml
 ```
 
 初回起動時に自動的にデータベースマイグレーションが実行される。
@@ -86,7 +87,7 @@ from openai import OpenAI
 
 client = OpenAI(
     base_url="http://localhost:8087/v1",
-    api_key="any"  # 上流のAPIキーは config.toml で設定
+    api_key="any"  # 上流のAPIキーは環境変数 REVERIE_UPSTREAM_API_KEY で設定
 )
 ```
 
@@ -97,7 +98,7 @@ client = OpenAI(
                   ↓
             埋め込み上流 → メタ生成 → 注入
                   ↓
-              SQLite (reverie.db)
+            PostgreSQL (pgvector)
             message / memory / user_profile
 ```
 
