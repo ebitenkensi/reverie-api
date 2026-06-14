@@ -1,5 +1,5 @@
 # Build stage
-FROM docker.io/library/rust:1.87-bookworm AS builder
+FROM docker.io/library/rust:1.88-bookworm AS builder
 WORKDIR /usr/src/reverie-api
 
 # Install protobuf compiler (needed by some dependencies) and pkg-config

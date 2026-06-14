@@ -381,6 +381,88 @@ where
 }
 
 // ---------------------------------------------------------------------------
+// memory operations (SQL-side filtering for maintenance)
+// ---------------------------------------------------------------------------
+
+/// Lightweight row for degradation candidates — embedding not needed.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct DegradationCandidate {
+    pub id: i64,
+    pub summary: String,
+}
+
+/// Load degradation candidates from DB using SQL-side filtering.
+///
+/// Returns memories where `importance < degrade_threshold AND resolution = 0`,
+/// ordered by `id`, limited to `batch_limit` rows. When `batch_limit` is 0,
+/// no LIMIT is applied (all eligible rows returned) by binding `NULL` to the
+/// LIMIT clause — PostgreSQL treats `LIMIT NULL` as "no limit".
+pub async fn load_degradation_candidates(
+    pool: &PgPool,
+    degrade_threshold: f64,
+    batch_limit: u32,
+) -> Result<Vec<DegradationCandidate>, AppError> {
+    let limit: Option<i64> = if batch_limit > 0 {
+        Some(batch_limit as i64)
+    } else {
+        None
+    };
+    let rows = sqlx::query_as::<_, DegradationCandidate>(
+        "SELECT id, summary FROM memory \
+         WHERE importance < $1 AND resolution = 0 \
+         ORDER BY id LIMIT $2",
+    )
+    .bind(degrade_threshold)
+    .bind(limit)
+    .fetch_all(pool)
+    .await?;
+    Ok(rows)
+}
+
+/// Count all degradation-eligible memories (importance < threshold, resolution = 0).
+///
+/// Used to compute the `deferred` count for logging. Note: this count and
+/// the candidates fetched by `load_degradation_candidates` are separate
+/// queries, so the `deferred = total - batch_limit` calculation may drift
+/// if rows are modified between the two calls. This is acceptable for
+/// informational logging — the actual processing remains correct.
+pub async fn count_degradation_candidates(
+    pool: &PgPool,
+    degrade_threshold: f64,
+) -> Result<i64, AppError> {
+    let row: (i64,) = sqlx::query_as(
+        "SELECT COUNT(*) FROM memory WHERE importance < $1 AND resolution = 0",
+    )
+    .bind(degrade_threshold)
+    .fetch_one(pool)
+    .await?;
+    Ok(row.0)
+}
+
+/// Delete memories that meet the deletion criteria in a single SQL statement.
+///
+/// Deleting is done entirely on the DB side: memories with
+/// `importance < min_importance AND created_turn < turn_threshold` are deleted,
+/// where `turn_threshold = current_turn - delete_grace_turns`.
+/// Returns the number of deleted rows.
+pub async fn delete_memories_eligible(
+    pool: &PgPool,
+    current_turn: i64,
+    min_importance: f64,
+    delete_grace_turns: u32,
+) -> Result<u64, AppError> {
+    let turn_threshold = current_turn - delete_grace_turns as i64;
+    let result = sqlx::query(
+        "DELETE FROM memory WHERE importance < $1 AND created_turn < $2",
+    )
+    .bind(min_importance)
+    .bind(turn_threshold)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
+// ---------------------------------------------------------------------------
 // user_profile operations (maintenance)
 // ---------------------------------------------------------------------------
 
