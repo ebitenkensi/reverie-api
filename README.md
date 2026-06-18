@@ -16,29 +16,32 @@ OpenAI 互換チャット補完 API のクライアントとアップストリ�
 ### 全体像
 
 ```mermaid
-flowchart LR
-    Client["クライアント<br/>"]
+flowchart TB
+    Client["クライアント"]
 
     subgraph reverie["reverie-api"]
-        direction TB
         Chat["POST /v1/chat/completions<br/>注入パイプライン"]
         Pass["その他の /v1/*<br/>透過プロキシ"]
         Maint["メンテナンス（背景）<br/>忘却 → 要約圧縮 → 人物像更新"]
     end
 
-    ChatUp["チャット上流"]
-    EmbUp["埋め込み上流"]
+    subgraph upstream["OpenAI 互換上流"]
+        direction LR
+        ChatUp["チャット上流"]
+        EmbUp["埋め込み上流"]
+    end
+
     DB[("PostgreSQL + pgvector<br/>message / memory /<br/>user_profile / system_state")]
 
     Client -->|チャット補完| Chat
     Client -->|その他の /v1/*| Pass
 
+    Chat -->|メタ生成・転送| ChatUp
     Chat -->|埋め込み生成| EmbUp
     Chat -->|検索・増幅・記録| DB
-    Chat -->|メタ生成・転送| ChatUp
+    Chat -.->|未圧縮が閾値超過で起動| Maint
     Pass -->|転送| ChatUp
 
-    DB -.->|未圧縮が閾値超過で起動| Maint
     Maint -->|要約・劣化・人物像生成| ChatUp
     Maint -->|要約の埋め込み生成| EmbUp
     Maint -->|読み書き| DB
