@@ -2,22 +2,53 @@
 
 OpenAI 互換チャット補完 API のクライアントとアップストリームの間に立つ
 透過プロキシ。階層構造をもつ長期記憶（message / memory / user_profile）に
-基づく動的システムプロンプトを注入し、クライアントの改変を一切要求しない。
+基づく動的システムプロンプトを注入し、ユーザー理解を行う。
 
 ## 特徴
 
-- **透過プロキシ**: `/v1/chat/completions` を横取りし、記憶に基づくシステムプロンプトを注入して上流へ転送。その他の `/v1/*` パスはすべて素通し
 - **階層記憶**: メッセージ → 要約圧縮（memory） → 人物像（user_profile）の3層構造
 - **コサイン類似度検索**: 埋め込みベクトルによる関連記憶の検索（ベクトルDB不要）
 - **忘却カスケード**: 減衰 → 劣化 → 削除による自然な記憶の消失
-- **ストリーム対応**: SSE 中継 + `delta.content` 蓄積。クライアント切断時は部分内容を破棄
-- **単一バイナリ**: 外部ミドルウェア不要。設定は `.env` ファイル一本化
+- **透過プロキシ**: `/v1/chat/completions` を横取りし、記憶に基づくシステムプロンプトを注入して上流へ転送。その他の `/v1/*` パスはすべて素通し
+
+## アーキテクチャ
+
+### 全体像
+
+```mermaid
+flowchart LR
+    Client["クライアント<br/>"]
+
+    subgraph reverie["reverie-api"]
+        direction TB
+        Chat["POST /v1/chat/completions<br/>注入パイプライン"]
+        Pass["その他の /v1/*<br/>透過プロキシ"]
+        Maint["メンテナンス（背景）<br/>忘却 → 要約圧縮 → 人物像更新"]
+    end
+
+    ChatUp["チャット上流"]
+    EmbUp["埋め込み上流"]
+    DB[("PostgreSQL + pgvector<br/>message / memory /<br/>user_profile / system_state")]
+
+    Client -->|チャット補完| Chat
+    Client -->|その他の /v1/*| Pass
+
+    Chat -->|埋め込み生成| EmbUp
+    Chat -->|検索・増幅・記録| DB
+    Chat -->|メタ生成・転送| ChatUp
+    Pass -->|転送| ChatUp
+
+    DB -.->|未圧縮が閾値超過で起動| Maint
+    Maint -->|要約・劣化・人物像生成| ChatUp
+    Maint -->|要約の埋め込み生成| EmbUp
+    Maint -->|読み書き| DB
+```
 
 ## 必要条件
 
-- 上流 OpenAI 互換サーバ（llama.cpp server, Ollama 等）。チャット補完と埋め込みを提供する（同一エンドポイントで可）
+- OpenAI 互換サーバ（llama.cpp, Ollama 等）。LLMと埋め込みモデル両方
 
-**コンテナで動かす場合**（推奨）
+**コンテナで動かす場合**
 
 - Podman または Docker（+ Compose）
 
@@ -26,23 +57,14 @@ OpenAI 互換チャット補完 API のクライアントとアップストリ�
 - Rust 2024 edition（1.85+）
 - PostgreSQL（pgvector 拡張）
 
+## クイックスタート
+
+```sh
+cp .env.example .env       # エンドポイントを調整
+podman compose up -d       # または: docker compose up -d
+```
+
 ## 設定
-
-`.env.example` を `.env` にコピーして調整:
-
-```sh
-cp .env.example .env
-```
-
-`.env` では `REVERIE_<SECTION>_<KEY>` 形式の環境変数で設定します。
-シェルやコンテナで既に設定されている環境変数は `.env` の値より優先されます。
-
-```sh
-# .env の例
-REVERIE_UPSTREAM_CHAT_BASE_URL=http://my-llm:8080/v1
-REVERIE_EMBEDDING_BASE_URL=http://my-llm:8080/v1
-REVERIE_SERVER_LISTEN=0.0.0.0:8087
-```
 
 ### 主要パラメータ
 
@@ -74,41 +96,9 @@ REVERIE_SERVER_LISTEN=0.0.0.0:8087
 | `REVERIE_MEMORY_DEGRADE_BATCH_LIMIT` | `0` | 1メンテナンスで劣化させる最大件数（0=無制限） |
 | `REVERIE_MEMORY_MERGE_THRESHOLD` | `0.85` | 重複記憶を統合（再活性化）する類似度閾値 |
 
-## 起動
+### クライアント設定
 
-### コンテナ（推奨）
-
-`compose.yaml` が pgvector 付き PostgreSQL（`db`）と本体（`api`）をまとめて起動する。イメージは `Containerfile` から自動ビルドされるため `cargo build` は不要。
-
-```sh
-cp .env.example .env       # 設定を調整（上記「設定」参照）
-podman compose up -d       # または: docker compose up -d
-```
-
-コンテナから DB へ届くよう、`.env` の待受と接続先をコンテナ向けにする:
-
-```sh
-REVERIE_SERVER_LISTEN=0.0.0.0:8087
-REVERIE_SERVER_DATABASE_URL=postgres://reverie:reverie@db:5432/reverie
-```
-
-上流 LLM はこの compose には含まれない。`REVERIE_UPSTREAM_CHAT_BASE_URL` / `REVERIE_EMBEDDING_BASE_URL` を自前のサーバへ向けること。ホスト上で動かしている LLM へはコンテナ内の `localhost` では届かないため、ホストの IP か `host.containers.internal`（Podman）/ `host.docker.internal`（Docker）を用いる。
-
-### ローカル開発
-
-PostgreSQL（pgvector）を別途用意し、`.env` の `REVERIE_SERVER_DATABASE_URL` を向けたうえで:
-
-```sh
-cargo run --release
-```
-
-DB だけコンテナで立てるなら `podman compose up -d db` が手軽。
-
-いずれの方法でも、初回起動時にデータベースマイグレーションが自動実行される。
-
-## クライアント設定
-
-既存の OpenAI 互換クライアントの `base_url` を reverie-api の待受アドレスに変更するだけで利用可能:
+既存の OpenAI 互換クライアントの `base_url` を reverie-api の待受アドレスに変更:
 
 ```python
 # 例: Python OpenAI クライアント
@@ -120,62 +110,7 @@ client = OpenAI(
 )
 ```
 
-## アーキテクチャ
-
-### 全体像
-
-```mermaid
-flowchart LR
-    Client["クライアント<br/>(OpenAI 互換)"]
-
-    subgraph reverie["reverie-api"]
-        direction TB
-        Chat["POST /v1/chat/completions<br/>注入パイプライン"]
-        Pass["その他の /v1/*<br/>透過プロキシ"]
-        Maint["メンテナンス（背景）<br/>忘却 → 要約圧縮 → 人物像更新"]
-    end
-
-    ChatUp["チャット上流"]
-    EmbUp["埋め込み上流"]
-    DB[("PostgreSQL + pgvector<br/>message / memory /<br/>user_profile / system_state")]
-
-    Client -->|チャット補完| Chat
-    Client -->|その他の /v1/*| Pass
-
-    Chat -->|埋め込み生成| EmbUp
-    Chat -->|検索・増幅・記録| DB
-    Chat -->|メタ生成・転送| ChatUp
-    Pass -->|転送| ChatUp
-
-    DB -.->|未圧縮が閾値超過で起動| Maint
-    Maint -->|要約・劣化・人物像生成| ChatUp
-    Maint -->|要約の埋め込み生成| EmbUp
-    Maint -->|読み書き| DB
-```
-
-ルートは2つだけ。`POST /v1/chat/completions` は記憶注入パイプライン（`proxy::chat`）へ、それ以外の `/v1/*` はすべて無改変の透過プロキシ（`proxy::passthrough`）へ振り分ける。`/health` はヘルスチェック。
-
-### モジュール構成
-
-| モジュール | 役割 |
-|---|---|
-| `main` | 設定読込・DB接続・マイグレーション・ルータ構築・graceful shutdown |
-| `config` | `.env` / 環境変数からの設定読込。`SecretString` で API キーをマスク |
-| `proxy::chat` | チャット補完ハンドラ。注入・転送・ターン記録 |
-| `proxy::passthrough` | チャット以外の `/v1/*` を上流へ素通し |
-| `proxy::stream` | SSE 中継と `delta.content` の蓄積（ターン記録用） |
-| `inject` | システムプロンプト注入の純粋関数 |
-| `memory::store` | 全テーブルの CRUD と pgvector 検索 |
-| `memory::consolidate` | message 群 → memory の要約圧縮・重複統合 |
-| `memory::forget` | 減衰・劣化・削除の判定（純粋関数） |
-| `memory::profile` | 人物像の差分統合・検証 |
-| `maintenance` | 忘却 → 圧縮 → 人物像更新のオーケストレーション |
-| `llm::client` | 埋め込み生成・メタ生成の OpenAI 互換クライアント |
-| `llm::prompts` | 各種プロンプト定数とビルダ |
-| `upstream` | HTTP クライアント生成・URL 正規化 |
-| `error` | ドメインエラー型（`AppError`） |
-
-### データモデル
+## データモデル
 
 PostgreSQL に4テーブル。利用者は単一・グローバルで、セッション識別は行わない。
 
@@ -198,15 +133,15 @@ PostgreSQL に4テーブル。利用者は単一・グローバルで、セッ�
 
 1. **埋め込み**: 当ターン入力を埋め込み上流でベクトル化。
 2. **検索**: pgvector のコサイン距離（`<=>`）で `memory` を検索。`similarity_threshold` 以上のものを類似度降順で上位 `top_k` 件取得。
-3. **ヒットなし**: 記憶が無ければ注入をスキップ（素通しだがターンとしては成立）。
-4. **増幅**: ヒットした記憶の `importance` を `amplification` だけ加算（上限 1.0）。ただし劣化済み（`resolution=1`）の記憶は増幅しない（後述のゾンビ・ループ回避）。
+3. **ヒットなし**: 記憶が無ければ注入をスキップ
+4. **増幅**: ヒットした記憶の `importance` を `amplification` だけ加算（上限 1.0）。ただし劣化済み（`resolution=1`）の記憶は増幅しない
 5. **人物像取得**: 最新の `user_profile` を読み込む。
 6. **メタ生成**: 人物像・関連記憶・当ターン入力から動的システムプロンプトを合成。
    - `synthesis=llm`（既定）: 上流 LLM へ独立した補完を発行して合成。関連が無いとモデルが判断した場合（「特になし」/ 空出力）は注入をスキップ。
-   - `synthesis=template`: LLM 呼び出しなしで固定テンプレートに埋め込む（低遅延）。
+   - `synthesis=template`: LLM 呼び出しなしで固定テンプレートに埋め込む
 7. **注入**: 得たプロンプトを会話列へ挿入し、上流へ転送。
 
-注入のいずれかの段階が失敗しても、リクエストは無改変のまま上流へ転送される（記憶機能はベストエフォート）。
+注入のいずれかの段階が失敗しても、リクエストは無改変のまま上流へ転送される。
 
 ### 注入規則（`inject`）
 
@@ -266,14 +201,4 @@ flowchart LR
 本回答の前に `reasoning_content` を出すモデル（Gemma 等）への対策:
 
 - 応答抽出は `content` を優先し、空なら `reasoning_content` をフォールバック採用（非ストリーム・ストリーム双方）。
-- `REVERIE_META_DISABLE_THINKING=true` で、内部のメタ生成・圧縮・劣化・人物像呼び出しに `chat_template_kwargs:{enable_thinking:false}` を付与し、推論出力で `max_tokens` を使い切って空応答になるのを防ぐ（llama.cpp 拡張、既定オフ）。
-
-## テスト
-
-```sh
-cargo test
-```
-
-## ライセンス
-
-MIT
+- `REVERIE_META_DISABLE_THINKING=true` で、内部のメタ生成・圧縮・劣化・人物像呼び出しに `chat_template_kwargs:{enable_thinking:false}` を付与し、推論出力で `max_tokens` を使い切って空応答になるのを防ぐ
