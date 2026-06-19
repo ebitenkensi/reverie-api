@@ -20,7 +20,6 @@ impl SecretString {
     }
 
     /// Expose the inner value as a string slice.
-    #[allow(dead_code)]
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -165,6 +164,42 @@ impl Default for MetaConfig {
     }
 }
 
+impl MetaConfig {
+    /// The configured meta-generation model, or `None` when unset.
+    ///
+    /// Maintenance tasks (consolidation, degradation, profile update) require
+    /// an explicit model and skip themselves when this returns `None`.
+    pub fn model(&self) -> Option<&str> {
+        if self.model.is_empty() {
+            None
+        } else {
+            Some(self.model.as_str())
+        }
+    }
+
+    /// The sampling parameters for an internal meta-generation call.
+    pub fn sampling(&self) -> MetaSampling {
+        MetaSampling {
+            temperature: self.temperature,
+            max_tokens: self.max_tokens,
+            disable_thinking: self.disable_thinking,
+        }
+    }
+}
+
+/// Sampling parameters for an internal meta-generation LLM call.
+///
+/// Bundled so callers pass one value instead of three positional arguments.
+#[derive(Debug, Clone, Copy)]
+pub struct MetaSampling {
+    /// Sampling temperature.
+    pub temperature: f64,
+    /// Maximum tokens to generate.
+    pub max_tokens: u32,
+    /// Whether to suppress reasoning-model thinking output.
+    pub disable_thinking: bool,
+}
+
 /// Memory-system tuning parameters.
 #[derive(Debug, Clone)]
 pub struct MemoryConfig {
@@ -227,7 +262,7 @@ impl Default for MemoryConfig {
 // ---------------------------------------------------------------------------
 
 /// Application-wide configuration.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Config {
     /// Server settings.
     pub server: ServerConfig,
@@ -239,18 +274,6 @@ pub struct Config {
     pub meta: MetaConfig,
     /// Memory system tuning parameters.
     pub memory: MemoryConfig,
-}
-
-impl Default for Config {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            upstream: UpstreamConfig::default(),
-            embedding: EmbeddingConfig::default(),
-            meta: MetaConfig::default(),
-            memory: MemoryConfig::default(),
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

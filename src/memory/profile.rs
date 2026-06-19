@@ -52,9 +52,7 @@ pub async fn update_profile(
         .unwrap_or(cursor);
 
     // 3. Determine model.
-    let model = if !config.meta.model.is_empty() {
-        config.meta.model.clone()
-    } else {
+    let Some(model) = config.meta.model() else {
         tracing::warn!("no model configured for profile update, skipping");
         return Ok(());
     };
@@ -69,11 +67,9 @@ pub async fn update_profile(
     let response = llm::client::generate_meta(
         http_client,
         chat_base_url,
-        &model,
-        config.meta.temperature,
-        config.meta.max_tokens,
+        model,
+        config.meta.sampling(),
         &config.upstream.api_key,
-        config.meta.disable_thinking,
         llm::prompts::PROFILE_SYSTEM_PROMPT,
         &user_prompt,
     )
@@ -142,17 +138,13 @@ fn validate_profile_update(old_body: &str, new_body: &str) -> Result<(), &'stati
         return Err("new body contains Unicode replacement character");
     }
 
-    // 3. No C0 control characters except tab, newline, carriage return.
+    // 3 & 4. No C0 control characters (except tab, newline, carriage return)
+    //        and no C1 control characters (0x80–0x9F).
     for ch in new_body.chars() {
         let code = ch as u32;
         if code < 0x20 && !matches!(ch, '\t' | '\n' | '\r') {
             return Err("new body contains disallowed C0 control character");
         }
-    }
-
-    // 4. No C1 control characters (0x80–0x9F).
-    for ch in new_body.chars() {
-        let code = ch as u32;
         if (0x80..=0x9F).contains(&code) {
             return Err("new body contains C1 control character");
         }

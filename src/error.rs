@@ -13,11 +13,6 @@ use thiserror::Error;
 ///
 /// Each variant corresponds to a failure domain in the system.
 /// Implements [`IntoResponse`] so handlers can return `AppError` directly.
-///
-/// # Note
-/// `#[allow(dead_code)]` is used because this type will be referenced by
-/// handler code added in Phase 1 onward.
-#[allow(dead_code)]
 #[derive(Error, Debug)]
 pub enum AppError {
     /// Configuration loading errors.

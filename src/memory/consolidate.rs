@@ -44,9 +44,7 @@ pub async fn consolidate(
     let user_prompt = llm::prompts::build_consolidation_user_prompt(&pairs);
 
     // Determine model for consolidation.
-    let model = if !config.meta.model.is_empty() {
-        config.meta.model.clone()
-    } else {
+    let Some(model) = config.meta.model() else {
         tracing::warn!("no model configured for consolidation, skipping");
         return Ok(());
     };
@@ -55,11 +53,9 @@ pub async fn consolidate(
     let response_text = llm::client::generate_meta(
         http_client,
         chat_base_url,
-        &model,
-        config.meta.temperature,
-        config.meta.max_tokens,
+        model,
+        config.meta.sampling(),
         &config.upstream.api_key,
-        config.meta.disable_thinking,
         llm::prompts::CONSOLIDATION_SYSTEM_PROMPT,
         &user_prompt,
     )

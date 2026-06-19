@@ -55,6 +55,31 @@ pub fn clean_headers(headers: &HeaderMap, api_key: &str) -> Result<HeaderMap, Ap
     Ok(cleaned)
 }
 
+/// Assemble an `axum::Response` from an upstream status, header set and
+/// body, dropping hop-by-hop headers along the way.
+///
+/// If the builder rejects the parts (e.g. an invalid header), fall back to
+/// an empty `500` response rather than panicking.
+pub fn response_from_parts(
+    status: StatusCode,
+    upstream_headers: &HeaderMap,
+    body: Body,
+) -> Response<Body> {
+    let mut builder = Response::builder().status(status);
+
+    for (name, value) in upstream_headers.iter() {
+        if !is_hop_by_hop(name) {
+            builder = builder.header(name, value);
+        }
+    }
+
+    builder.body(body).unwrap_or_else(|_| {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+        resp
+    })
+}
+
 /// Transform an upstream `reqwest::Response` into an `axum::Response`.
 ///
 /// SSE responses (`Content-Type: text/event-stream`) are streamed;
@@ -79,20 +104,5 @@ pub async fn build_response(upstream: reqwest::Response) -> Result<Response<Body
         .await
         .map_err(|e| AppError::Upstream(Box::new(e)))?;
 
-    let mut builder = Response::builder().status(status);
-
-    for (name, value) in headers.iter() {
-        if !is_hop_by_hop(name) {
-            builder = builder.header(name, value);
-        }
-    }
-
-    match builder.body(Body::from(body)) {
-        Ok(resp) => Ok(resp),
-        Err(_) => {
-            let mut resp = Response::new(Body::empty());
-            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            Ok(resp)
-        }
-    }
+    Ok(response_from_parts(status, &headers, Body::from(body)))
 }

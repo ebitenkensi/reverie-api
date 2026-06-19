@@ -3,7 +3,7 @@
 //! turn recording (§7.4).
 
 use axum::body::Body;
-use axum::http::{Response, StatusCode};
+use axum::http::Response;
 use bytes::Bytes;
 use futures::channel::mpsc;
 use futures::StreamExt;
@@ -27,22 +27,7 @@ pub fn into_response(upstream: reqwest::Response) -> Response<Body> {
     let headers = upstream.headers().clone();
     let stream = upstream.bytes_stream();
 
-    let mut builder = Response::builder().status(status);
-
-    for (name, value) in headers.iter() {
-        if !super::is_hop_by_hop(name) {
-            builder = builder.header(name, value);
-        }
-    }
-
-    match builder.body(Body::from_stream(stream)) {
-        Ok(resp) => resp,
-        Err(_) => {
-            let mut resp = Response::new(Body::empty());
-            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            resp
-        }
-    }
+    super::response_from_parts(status, &headers, Body::from_stream(stream))
 }
 
 // ---------------------------------------------------------------------------
@@ -68,23 +53,7 @@ pub fn into_response_with_accumulator(
     tokio::spawn(relay_sse_task(upstream, chunk_tx, accum_tx));
 
     let body = Body::from_stream(chunk_rx);
-
-    let mut builder = Response::builder().status(status);
-
-    for (name, value) in headers.iter() {
-        if !super::is_hop_by_hop(name) {
-            builder = builder.header(name, value);
-        }
-    }
-
-    let response = match builder.body(body) {
-        Ok(resp) => resp,
-        Err(_) => {
-            let mut resp = Response::new(Body::empty());
-            *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
-            resp
-        }
-    };
+    let response = super::response_from_parts(status, &headers, body);
 
     (response, accum_rx)
 }

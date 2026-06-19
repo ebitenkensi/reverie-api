@@ -11,7 +11,8 @@ use crate::error::AppError;
 // Row types
 // ---------------------------------------------------------------------------
 
-/// A row from the `user_profile` table.
+/// A row from the `user_profile` table. `version` is read only by tests;
+/// production reads `body` and `update_cursor`.
 #[allow(dead_code)]
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct ProfileRow {
@@ -20,11 +21,12 @@ pub struct ProfileRow {
     pub update_cursor: i64,
 }
 
-/// A row from the `memory` table.
-#[allow(dead_code)]
+/// A full row from the `memory` table. Used only by test assertions —
+/// production reads narrower projections ([`SimilarMemoryRow`],
+/// [`MemorySummaryRow`], [`DegradationCandidate`]).
+#[cfg(test)]
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct MemoryRow {
-    pub id: i64,
     pub summary: String,
     pub importance: f64,
     pub resolution: i32,
@@ -32,28 +34,23 @@ pub struct MemoryRow {
     pub created_turn: i64,
 }
 
-/// A row from the `memory` table with similarity score.
-#[allow(dead_code)]
+/// A row from the `memory` table with similarity score. Only the columns
+/// the injection pipeline reads are projected.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct SimilarMemoryRow {
     pub id: i64,
     pub summary: String,
-    pub importance: f64,
     pub resolution: i32,
-    pub created_turn: i64,
     pub similarity: f64,
 }
 
-/// A row from the `message` table (un-consolidated messages).
-#[allow(dead_code)]
+/// A row from the `message` table (un-consolidated messages). Only the
+/// columns consolidation reads are projected.
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct MessageRow {
     pub id: i64,
     pub role: String,
     pub content: String,
-    pub token_est: i64,
-    pub consolidated: bool,
-    pub created_at: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -117,7 +114,6 @@ pub async fn increment_turn_counter(pool: &PgPool) -> Result<i64, AppError> {
 }
 
 /// Get the current turn counter value (without incrementing).
-#[allow(dead_code)]
 pub async fn get_turn_counter(pool: &PgPool) -> Result<i64, AppError> {
     let row: (i64,) = sqlx::query_as(
         "SELECT turn_counter FROM system_state WHERE id = 1",
@@ -132,7 +128,6 @@ pub async fn get_turn_counter(pool: &PgPool) -> Result<i64, AppError> {
 // ---------------------------------------------------------------------------
 
 /// Get the latest user_profile, returns `None` if no profile exists yet.
-#[allow(dead_code)]
 pub async fn get_latest_profile(pool: &PgPool) -> Result<Option<ProfileRow>, AppError> {
     let row = sqlx::query_as::<_, ProfileRow>(
         "SELECT version, body, update_cursor FROM user_profile ORDER BY version DESC LIMIT 1",
@@ -146,11 +141,11 @@ pub async fn get_latest_profile(pool: &PgPool) -> Result<Option<ProfileRow>, App
 // memory operations
 // ---------------------------------------------------------------------------
 
-/// Load all memories ordered by id.
-#[allow(dead_code)]
+/// Load all memories ordered by id. Test-only helper for assertions.
+#[cfg(test)]
 pub async fn load_all_memories(pool: &PgPool) -> Result<Vec<MemoryRow>, AppError> {
     let rows = sqlx::query_as::<_, MemoryRow>(
-        "SELECT id, summary, importance, resolution, embedding, created_turn \
+        "SELECT summary, importance, resolution, embedding, created_turn \
          FROM memory ORDER BY id",
     )
     .fetch_all(pool)
@@ -167,7 +162,7 @@ pub async fn search_memories(
     limit: usize,
 ) -> Result<Vec<SimilarMemoryRow>, AppError> {
     sqlx::query_as::<_, SimilarMemoryRow>(
-        "SELECT id, summary, importance, resolution, created_turn, \
+        "SELECT id, summary, resolution, \
          1 - (embedding <=> $1) AS similarity \
          FROM memory \
          WHERE 1 - (embedding <=> $1) >= $2 \
@@ -210,7 +205,6 @@ where
 /// Increase the importance of a memory, capping at `1.0`.
 ///
 /// PostgreSQL's scalar `LEAST()` clamps the value: `LEAST(1.0, importance + delta)`.
-#[allow(dead_code)]
 pub async fn amplify_importance(
     pool: &PgPool,
     id: i64,
@@ -227,12 +221,11 @@ pub async fn amplify_importance(
 }
 
 /// Load all un-consolidated messages ordered by id.
-#[allow(dead_code)]
 pub async fn load_unconsolidated_messages(
     pool: &PgPool,
 ) -> Result<Vec<MessageRow>, AppError> {
     let rows = sqlx::query_as::<_, MessageRow>(
-        "SELECT id, role, content, token_est, consolidated, created_at \
+        "SELECT id, role, content \
          FROM message WHERE NOT consolidated ORDER BY id",
     )
     .fetch_all(pool)
@@ -249,7 +242,6 @@ pub async fn load_unconsolidated_messages(
 /// Multiplies `importance` by `decay_rate` for all memories where
 /// `current_turn - created_turn > decay_after_turns`.
 /// Returns the number of affected rows.
-#[allow(dead_code)]
 pub async fn decay_memory_importance(
     pool: &PgPool,
     current_turn: i64,
@@ -267,16 +259,6 @@ pub async fn decay_memory_importance(
     Ok(result.rows_affected())
 }
 
-/// Delete a memory by ID.
-#[allow(dead_code)]
-pub async fn delete_memory(pool: &PgPool, id: i64) -> Result<(), AppError> {
-    sqlx::query("DELETE FROM memory WHERE id = $1")
-        .bind(id)
-        .execute(pool)
-        .await?;
-    Ok(())
-}
-
 /// Update a degraded memory's summary and set resolution=1, keeping the
 /// original embedding intact.
 ///
@@ -286,7 +268,6 @@ pub async fn delete_memory(pool: &PgPool, id: i64) -> Result<(), AppError> {
 /// "Kyoto"). Only the displayed text becomes vague. Re-generating the
 /// embedding from the vague text would create a universal matcher that
 /// harms search quality.
-#[allow(dead_code)]
 pub async fn degrade_memory_summary_only(
     pool: &PgPool,
     id: i64,
@@ -306,7 +287,6 @@ pub async fn degrade_memory_summary_only(
 /// embedding, and created_turn. Used when a consolidation detects that
 /// a new summary duplicates an existing memory — the existing memory is
 /// updated with fresh content rather than creating a duplicate.
-#[allow(dead_code)]
 pub async fn reactivate_memory<'e, E>(
     executor: E,
     id: i64,
@@ -489,14 +469,24 @@ where
     Ok(())
 }
 
+/// Lightweight row for profile updates — only the columns the profile
+/// update actually reads.
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct MemorySummaryRow {
+    pub summary: String,
+    pub created_turn: i64,
+}
+
 /// Load memories created after the given cursor (for profile update).
-#[allow(dead_code)]
+///
+/// Returns only `summary` and `created_turn` — the profile update never
+/// needs embeddings or importance, so they are not transferred.
 pub async fn load_memories_since_cursor(
     pool: &PgPool,
     cursor: i64,
-) -> Result<Vec<MemoryRow>, AppError> {
-    let rows = sqlx::query_as::<_, MemoryRow>(
-        "SELECT id, summary, importance, resolution, embedding, created_turn \
+) -> Result<Vec<MemorySummaryRow>, AppError> {
+    let rows = sqlx::query_as::<_, MemorySummaryRow>(
+        "SELECT summary, created_turn \
          FROM memory WHERE created_turn > $1 ORDER BY created_turn",
     )
     .bind(cursor)
@@ -651,23 +641,6 @@ mod tests {
             .bind("new")
             .fetch_one(&pool).await.unwrap();
         assert!((row.0 - 0.9).abs() < 1e-6);
-    }
-
-    #[sqlx::test(migrations = "./migrations")]
-    async fn test_delete_memory(pool: PgPool) {
-        let emb = dummy_embedding();
-        sqlx::query("INSERT INTO memory (summary, importance, embedding, created_turn) VALUES ($1, $2, $3, $4)")
-            .bind("to_delete").bind(0.1).bind(&emb).bind(1i64).execute(&pool).await.unwrap();
-
-        let id: (i64,) = sqlx::query_as("SELECT id FROM memory WHERE summary = $1")
-            .bind("to_delete")
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-
-        assert_eq!(load_all_memories(&pool).await.unwrap().len(), 1);
-        delete_memory(&pool, id.0).await.unwrap();
-        assert_eq!(load_all_memories(&pool).await.unwrap().len(), 0);
     }
 
     #[sqlx::test(migrations = "./migrations")]

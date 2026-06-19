@@ -131,14 +131,16 @@ async fn try_injection(
         ))
     } else {
         // LLM mode (default): synthesize via chat completion.
-        let meta_model = if !state.config.meta.model.is_empty() {
-            state.config.meta.model.clone()
-        } else if let Some(model) = request_model {
-            model.to_string()
-        } else {
-            return Err(AppError::MetaGeneration(
-                "no model configured or provided for meta-generation".into(),
-            ));
+        let meta_model = match state.config.meta.model() {
+            Some(m) => m.to_string(),
+            None => match request_model {
+                Some(model) => model.to_string(),
+                None => {
+                    return Err(AppError::MetaGeneration(
+                        "no model configured or provided for meta-generation".into(),
+                    ));
+                }
+            },
         };
 
         let system_prompt = llm::prompts::META_SYSTEM_PROMPT;
@@ -152,10 +154,8 @@ async fn try_injection(
             &state.http_client,
             &state.upstream_url,
             &meta_model,
-            state.config.meta.temperature,
-            state.config.meta.max_tokens,
+            state.config.meta.sampling(),
             &state.config.upstream.api_key,
-            state.config.meta.disable_thinking,
             system_prompt,
             &user_prompt,
         )
@@ -168,6 +168,48 @@ async fn try_injection(
     };
 
     Ok(meta_prompt)
+}
+
+/// Run the injection pipeline for a valid turn and return the (possibly
+/// modified) request body. On injection failure — or when no memory is
+/// relevant — the original body is returned unchanged (FR-2.7).
+async fn build_modified_body(
+    state: &Arc<AppState>,
+    body: &Value,
+    user_content: &str,
+    request_model: Option<&str>,
+) -> Value {
+    let injection_start = Instant::now();
+    let injection_result = try_injection(state, user_content, request_model).await;
+    tracing::info!(
+        elapsed = ?injection_start.elapsed(),
+        injected = matches!(injection_result, Ok(Some(_))),
+        "injection pipeline finished"
+    );
+    match injection_result {
+        Ok(Some(prompt)) => {
+            let original_messages = body
+                .get("messages")
+                .and_then(|m| m.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let injected = inject::inject(original_messages, &prompt);
+            let mut new_body = body.clone();
+            new_body["messages"] = Value::Array(injected);
+            new_body
+        }
+        // No memories found — no injection, but still a valid turn.
+        Ok(None) => body.clone(),
+        Err(e) => {
+            // Injection failed — log and fall back to original body (FR-2.7).
+            if matches!(e, AppError::Database(_)) {
+                tracing::error!("injection pipeline failed due to DB error, skipping: {e}");
+            } else {
+                tracing::warn!("injection pipeline failed, skipping: {e}");
+            }
+            body.clone()
+        }
+    }
 }
 
 /// Handle `POST /v1/chat/completions`.
@@ -194,39 +236,7 @@ pub async fn handle(
 
     // Try injection pipeline if this is a valid turn.
     let modified_body = if let Some(user_content) = &user_input {
-        let injection_start = Instant::now();
-        let injection_result = try_injection(&state, user_content, request_model).await;
-        tracing::info!(
-            elapsed = ?injection_start.elapsed(),
-            injected = matches!(injection_result, Ok(Some(_))),
-            "injection pipeline finished"
-        );
-        match injection_result {
-            Ok(Some(prompt)) => {
-                let original_messages = body
-                    .get("messages")
-                    .and_then(|m| m.as_array())
-                    .cloned()
-                    .unwrap_or_default();
-                let injected = inject::inject(original_messages, &prompt);
-                let mut new_body = body.clone();
-                new_body["messages"] = Value::Array(injected);
-                new_body
-            }
-            Ok(None) => {
-                // No memories found — no injection, but still a valid turn.
-                body.clone()
-            }
-            Err(e) => {
-                // Injection failed — log and fall back to original body (FR-2.7).
-                if matches!(e, AppError::Database(_)) {
-                    tracing::error!("injection pipeline failed due to DB error, skipping: {e}");
-                } else {
-                    tracing::warn!("injection pipeline failed, skipping: {e}");
-                }
-                body.clone()
-            }
-        }
+        build_modified_body(&state, &body, user_content, request_model).await
     } else {
         body
     };
@@ -371,21 +381,12 @@ async fn handle_non_stream_with_turn(
     let assistant_content = extract_assistant_content(&response_value);
 
     // Helper to build the upstream response.
-    let build_response = || {
-        let mut builder = Response::builder().status(status);
-        for (name, value) in headers.iter() {
-            if !super::is_hop_by_hop(name) {
-                builder = builder.header(name, value);
-            }
-        }
-        match builder.body(Body::from(body_bytes.clone())) {
-            Ok(resp) => Ok(resp),
-            Err(_) => {
-                let mut resp = Response::new(Body::empty());
-                *resp.status_mut() = axum::http::StatusCode::INTERNAL_SERVER_ERROR;
-                Ok(resp)
-            }
-        }
+    let build_response = || -> Result<Response<Body>, AppError> {
+        Ok(super::response_from_parts(
+            status,
+            &headers,
+            Body::from(body_bytes.clone()),
+        ))
     };
 
     // Increment turn counter.

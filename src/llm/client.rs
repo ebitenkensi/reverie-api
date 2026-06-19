@@ -1,6 +1,6 @@
 //! OpenAI-compatible client for embedding and meta-generation.
 
-use crate::config::SecretString;
+use crate::config::{MetaSampling, SecretString};
 use crate::error::AppError;
 use serde_json::Value;
 
@@ -72,15 +72,12 @@ pub async fn generate_embedding(
 /// Calls POST `{base_url}/chat/completions` with `stream: false`.
 /// Returns the assistant's content string.
 /// On any failure, returns `AppError::MetaGeneration` with a descriptive message.
-#[allow(clippy::too_many_arguments)]
 pub async fn generate_meta(
     client: &reqwest::Client,
     base_url: &str,
     model: &str,
-    temperature: f64,
-    max_tokens: u32,
+    sampling: MetaSampling,
     api_key: &SecretString,
-    disable_thinking: bool,
     system_prompt: &str,
     user_prompt: &str,
 ) -> Result<String, AppError> {
@@ -95,8 +92,8 @@ pub async fn generate_meta(
 
     let mut body = serde_json::json!({
         "model": model,
-        "temperature": temperature,
-        "max_tokens": max_tokens,
+        "temperature": sampling.temperature,
+        "max_tokens": sampling.max_tokens,
         "stream": false,
         "messages": [
             {"role": "system", "content": system_prompt},
@@ -106,7 +103,7 @@ pub async fn generate_meta(
 
     // Suppress reasoning-model thinking output on internal calls when enabled.
     // Non-standard llama.cpp extension; only sent when explicitly opted in.
-    if disable_thinking {
+    if sampling.disable_thinking {
         body["chat_template_kwargs"] = serde_json::json!({"enable_thinking": false});
     }
 
