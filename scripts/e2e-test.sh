@@ -89,18 +89,22 @@ test_chat_completions_non_stream() {
     local body
     body=$(curl -sf -X POST "${BASE_URL}/v1/chat/completions" \
         -H 'Content-Type: application/json' \
-        -d '{"model":"Qwen3-VL-Embedding-8B-Q8_0.gguf","messages":[{"role":"user","content":"Hello"}],"max_tokens":5}') \
+        -d '{"model":"Qwen3-VL-Embedding-8B-Q8_0.gguf","messages":[{"role":"user","content":"Hello"}],"max_tokens":64}') \
         || { fail "POST /v1/chat/completions (non-stream) failed (exit code $?)"; return; }
+    # A reasoning/thinking upstream emits its output under `reasoning_content`
+    # while `content` stays empty (finish_reason=length) until the reasoning
+    # budget is exhausted. reverie-api treats reasoning_content as valid output
+    # (see extract_assistant_content in src/proxy/chat.rs), so accept either.
     if echo "$body" | python3 -c "
 import sys, json
 d = json.load(sys.stdin)
 choices = d.get('choices', [])
 assert len(choices) > 0, 'choices is empty'
 msg = choices[0].get('message', {})
-content = msg.get('content', '')
-assert len(content) > 0, 'message content is empty'
+text = (msg.get('content') or msg.get('reasoning_content') or '').strip()
+assert len(text) > 0, 'both content and reasoning_content are empty'
 " 2>/dev/null; then
-        pass "POST /v1/chat/completions (non-stream) → 200, choices[0].message.content non-empty"
+        pass "POST /v1/chat/completions (non-stream) → 200, assistant output non-empty (content or reasoning_content)"
     else
         fail "POST /v1/chat/completions (non-stream) response invalid: $(echo "$body" | head -c 300)"
     fi
@@ -178,25 +182,42 @@ test_db_turn_counter() {
 }
 
 test_chat_no_user_message() {
-    echo "7. chat_no_user_message"
-    local body
-    body=$(curl -sf -X POST "${BASE_URL}/v1/chat/completions" \
+    echo "7. chat_no_user_message (FR-2.2: not a turn)"
+    local container
+    container=$(discover_db_container)
+    if [[ -z "$container" ]]; then
+        skip "No DB container found via podman ps — cannot verify turn invariant"
+        return
+    fi
+
+    # A request without any role:"user" message must be forwarded verbatim
+    # WITHOUT being recorded as a turn: no injection, no message rows, no
+    # turn_counter increment (FR-2.2). We send a system-only message rather
+    # than an empty messages[] array, because an empty array makes some
+    # upstream chat templates crash (messages[0]['role'] on undefined → 500),
+    # which is an upstream limitation, not a reverie-api behaviour.
+    local turn_before msg_before
+    turn_before=$(db_query "$container" "SELECT turn_counter FROM system_state WHERE id = 1")
+    msg_before=$(db_query "$container" "SELECT count(*) FROM message")
+
+    local http_code
+    http_code=$(curl -s -o /dev/null -w '%{http_code}' \
+        -X POST "${BASE_URL}/v1/chat/completions" \
         -H 'Content-Type: application/json' \
-        -d '{"model":"Qwen3-VL-Embedding-8B-Q8_0.gguf","messages":[],"max_tokens":5}') \
-        || { fail "POST /v1/chat/completions (empty messages) failed (exit code $?)"; return; }
-    if echo "$body" | python3 -c "
-import sys, json
-d = json.load(sys.stdin)
-choices = d.get('choices', [])
-assert len(choices) > 0, 'choices is empty'
-msg = choices[0].get('message', {})
-content = msg.get('content', '')
-# For passthrough with empty messages, we still expect a response
-assert len(content) > 0, 'message content is empty'
-" 2>/dev/null; then
-        pass "POST /v1/chat/completions (empty messages, passthrough) → 200 with valid response"
+        -d '{"model":"Qwen3-VL-Embedding-8B-Q8_0.gguf","messages":[{"role":"system","content":"You are helpful."}],"max_tokens":16}') || true
+    if [[ "$http_code" != "200" ]]; then
+        fail "POST /v1/chat/completions (system-only passthrough) returned HTTP ${http_code}, expected 200"
+        return
+    fi
+
+    local turn_after msg_after
+    turn_after=$(db_query "$container" "SELECT turn_counter FROM system_state WHERE id = 1")
+    msg_after=$(db_query "$container" "SELECT count(*) FROM message")
+
+    if [[ "$turn_before" == "$turn_after" && "$msg_before" == "$msg_after" ]]; then
+        pass "no-user-message → 200 passthrough, NOT recorded (turn_counter=${turn_after}, messages=${msg_after} unchanged)"
     else
-        fail "POST /v1/chat/completions (empty messages) response invalid: $(echo "$body" | head -c 300)"
+        fail "no-user-message altered state: turn ${turn_before}→${turn_after}, messages ${msg_before}→${msg_after} (expected unchanged)"
     fi
 }
 
