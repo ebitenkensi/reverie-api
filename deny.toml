@@ -1,0 +1,40 @@
+# cargo-deny 設定
+# https://embarkstudios.github.io/cargo-deny/
+#
+# 実行: cargo deny check            （全チェック）
+#       cargo deny check licenses   （ライセンスのみ）
+
+[graph]
+all-features = true
+
+[licenses]
+# 許諾型（パーミッシブ）のみを明示的に許可する。
+# ここに無いライセンス（GPL / AGPL / MPL / SSPL など強制コピーレフト）が
+# 新たな依存に紛れ込んだ瞬間、ビルドを弾く。
+# r-efi の "... OR LGPL-2.1-or-later" は OR ゆえ MIT/Apache 側で充足され通る。
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "Zlib",
+    "ISC",
+    "Unicode-3.0",
+    "CDLA-Permissive-2.0"
+]
+confidence-threshold = 0.8
+
+[advisories]
+# RUSTSEC アドバイザリ DB に対する脆弱性チェック。
+# 既定で脆弱性・yank 済みクレートを deny する。
+yanked = "deny"
+
+[bans]
+# 同一クレートの複数バージョン混在は警告のみ（依存の都合で頻発するため）。
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+# crates.io 以外の未知レジストリ・git ソースは拒否。
+unknown-registry = "deny"
+unknown-git = "deny"
